@@ -2,7 +2,12 @@
 //! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
 //! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME uses a
 //! session-scoped ScreenCast portal stream, also available as a KDE fallback.
-//! No global input capabilities are assumed in a Wayland session.
+//! Input injection is opt-in (DESKDIVE_WAYLAND_INPUT=1) and requires the
+//! wlroots virtual pointer/keyboard protocols plus read access to
+//! /dev/input/event* for physical takeover monitoring.
+
+mod evdev;
+mod input;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -32,6 +37,8 @@ struct WaylandMonitor {
 pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
     capture: Arc<Mutex<CaptureSession>>,
+    input: Option<Arc<Mutex<input::WaylandInput>>>,
+    capabilities: Capabilities,
 }
 
 enum CaptureSession {
@@ -1301,7 +1308,9 @@ fn map_spectacle_frame(
 }
 
 fn unavailable() -> DesktopError {
-    DesktopError::Unavailable("Wayland input".into())
+    DesktopError::Unavailable(
+        "Wayland input is disabled or unavailable (set DESKDIVE_WAYLAND_INPUT=1 with virtual pointer/keyboard protocols and /dev/input access)".into(),
+    )
 }
 
 fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
@@ -1376,10 +1385,76 @@ impl WaylandDesktop {
             CaptureTool::Portal => CaptureSession::Portal(portal::Session::open()?),
             _ => Self::new_grim()?,
         };
+        let opt_in = input::enabled();
+        let input = if opt_in {
+            match input::WaylandInput::connect() {
+                Ok(input) => Some(Arc::new(Mutex::new(input))),
+                Err(error) => {
+                    tracing::warn!("Wayland input opt-in unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let monitoring = opt_in && evdev::probe();
+        if opt_in && !monitoring {
+            tracing::warn!(
+                "Wayland physical input monitor unavailable; desktop actions stay fail-closed"
+            );
+        }
+        let capabilities = Capabilities {
+            capture: true,
+            capture_exclusion: false,
+            input_injection: input.is_some(),
+            physical_input_monitoring: monitoring,
+            keyboard_confirmation: false,
+            intervention: monitoring.then_some(InterventionCapability {
+                source: InterventionSource::Evdev,
+                relinquishment_bound: Duration::from_millis(100),
+            }),
+        };
         Ok(Self {
             core: Arc::default(),
             capture: Arc::new(Mutex::new(session)),
+            input,
+            capabilities,
         })
+    }
+
+    fn input_layout(&self) -> Result<Vec<(Rect, Rect)>, DesktopError> {
+        let mut capture = self.capture.lock().unwrap();
+        match &mut *capture {
+            CaptureSession::Plasma(session) => {
+                session.refresh()?;
+                Ok(session
+                    .monitors
+                    .iter()
+                    .map(|monitor| (monitor.info.bounds, monitor.logical))
+                    .collect())
+            }
+            CaptureSession::Single { bounds, .. } => Ok(vec![(
+                *bounds,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: bounds.width,
+                    height: bounds.height,
+                },
+            )]),
+            CaptureSession::Portal(session) => {
+                let monitor = session.monitor()?;
+                Ok(vec![(
+                    monitor.bounds,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: monitor.bounds.width,
+                        height: monitor.bounds.height,
+                    },
+                )])
+            }
+        }
     }
 
     fn new_grim() -> Result<CaptureSession, DesktopError> {
@@ -1527,33 +1602,57 @@ impl Driver for WaylandDesktop {
         Ok(super::niri::focused_window())
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
-        Ok(None)
+        Ok(self
+            .input
+            .as_ref()
+            .and_then(|input| input.lock().unwrap().pointer_state()))
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        let monitors = self.input_layout()?;
+        let (nx, ny) = input::normalized_layout_point(&monitors, x, y)?;
+        input.lock().unwrap().move_absolute(nx, ny, (x, y))
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        input.lock().unwrap().button(button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        input.lock().unwrap().wheel(delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        input.lock().unwrap().key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        let Some(input) = self.input.clone() else {
+            return Err(unavailable());
+        };
+        let text = text.to_owned();
+        tokio::task::spawn_blocking(move || input.lock().unwrap().type_text(&text))
+            .await
+            .map_err(|error| DesktopError::Backend(format!("Wayland input task: {error}")))?
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
-        Box::pin(futures::stream::pending())
+        if self.capabilities.physical_input_monitoring {
+            evdev::subscribe()
+        } else {
+            // No physical input monitoring is claimed, so there is nothing to report.
+            // An error here would end the whole session, including observation.
+            Box::pin(futures::stream::pending())
+        }
     }
     fn caps(&self) -> Capabilities {
-        Capabilities {
-            capture: true,
-            ..Capabilities::default()
-        }
+        self.capabilities
     }
 }
 
@@ -1579,6 +1678,11 @@ mod tests {
                 tool: CaptureTool::Grim,
                 bounds,
             })),
+            input: None,
+            capabilities: Capabilities {
+                capture: true,
+                ..Capabilities::default()
+            },
         }
     }
 

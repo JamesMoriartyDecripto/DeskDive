@@ -27,7 +27,7 @@ deskdive mcp --print-config --session wayland   # keep --session in the printed 
 | --- | --- | --- | --- |
 | **KDE Plasma (KWin)** | `org.kde.KWin.ScreenShot2` (`21.24 ms` median on virtual KWin; `spectacle` fallback) | `wlr-layer-shell` Pill/Popover, 6 locales, `StatusNotifierWatcher` tray | Trusted `Confirm` / ACP approval cards refuse (`Unavailable`) without hardware input provenance |
 | **Sway (wlroots)** | `grim` | `wlr-layer-shell` HUD, verified live `1.0 <-> 1.5` scale switching | Same hardware-origin boundary on trusted confirmation |
-| **niri** | `grim` (`zwlr-screencopy`), per output | `wlr-layer-shell` Pill/Popover, selected automatically | Native input is capture-only for now; `xwayland-satellite` tiles the X11 HUD, so DeskDive uses the layer-shell HUD |
+| **niri** | `grim` (`zwlr-screencopy`), per output | `wlr-layer-shell` Pill/Popover, selected automatically | Opt-in virtual pointer/keyboard input with evdev physical monitoring; `xwayland-satellite` tiles the X11 HUD, so DeskDive uses the layer-shell HUD |
 | **GNOME Shell** | `xdg-desktop-portal` ScreenCast (`266.5 ms` median nested) | No `wlr-layer-shell` on GNOME | Overlay unavailable; `doctor` and `self-check` report it explicitly |
 | **Hyprland (wlroots)** | `grim` | `wlr-layer-shell` | Nested container test lacked a usable output; real-GPU reports and PRs welcome |
 
@@ -38,9 +38,25 @@ override-redirect windows. The X11 HUD would be tiled as ordinary windows, and
 X11 root capture is blank. With `--features wayland`, DeskDive therefore uses
 native Wayland on niri automatically: `grim` per-output capture, the
 `wlr-layer-shell` HUD, and read-only focused-window metadata from
-`NIRI_SOCKET`. Desktop input stays capture-only until monitored Wayland input
-is available. `--session x11` still drives XWayland windows explicitly and
+`NIRI_SOCKET`. `--session x11` still drives XWayland windows explicitly and
 also uses the native layer-shell HUD instead of the unusable X11 HUD.
+
+## Native Wayland input (niri and wlroots, opt-in)
+
+Set `DESKDIVE_WAYLAND_INPUT=1` to enable pointer and keyboard injection
+through `zwlr_virtual_pointer_manager_v1` and
+`zwp_virtual_keyboard_manager_v1`. Physical mouse or keyboard activity pauses
+automation immediately: DeskDive reads `/dev/input/event*` read-only, which
+requires read access for the user (for example membership in the `input`
+group).
+
+The virtual keyboard uploads a small generated XKB keymap, so text handles
+Unicode directly and key chords keep standard US Shift symbols. If the
+compositor lacks either protocol, or no input device can be opened, input and
+monitoring stay unavailable and desktop actions remain fail-closed. Local
+`Confirm` cards for risky actions are still unavailable on the layer-shell
+HUD, so those actions continue to fail closed until trusted Wayland
+confirmation lands.
 
 ## KDE Plasma registration
 

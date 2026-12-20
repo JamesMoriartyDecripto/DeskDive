@@ -257,7 +257,7 @@ const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. Nati
     control is capture-only for now. Try it with --session wayland.";
 
 const NIRI_NOTE: &str = "niri desktop: using native Wayland capture and the layer-shell HUD. \
-    Native input is not available yet; --session x11 drives XWayland windows only.";
+    Native input is opt-in with DESKDIVE_WAYLAND_INPUT=1; --session x11 drives XWayland windows only.";
 
 pub(crate) const NO_WAYLAND_BUILD: &str = "this build has no Wayland support. Rebuild with \
     --features wayland, or use --session x11 to drive XWayland windows only";

@@ -362,6 +362,7 @@ pub enum InterventionSource {
     XInput2,
     Win32LowLevelHook,
     QuartzEventTap,
+    Evdev,
     Fake,
 }
 
