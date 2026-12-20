@@ -1522,7 +1522,9 @@ impl Driver for WaylandDesktop {
     }
 
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
-        Ok(None)
+        // niri is the only Wayland compositor wired for read-only focus
+        // metadata today. Other compositors keep the honest None.
+        Ok(super::niri::focused_window())
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)

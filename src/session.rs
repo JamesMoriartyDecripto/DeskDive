@@ -256,12 +256,32 @@ pub struct Control {
 const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. Native Wayland \
     control is capture-only for now. Try it with --session wayland.";
 
+const NIRI_NOTE: &str = "niri desktop: using native Wayland capture and the layer-shell HUD. \
+    Native input is not available yet; --session x11 drives XWayland windows only.";
+
 pub(crate) const NO_WAYLAND_BUILD: &str = "this build has no Wayland support. Rebuild with \
     --features wayland, or use --session x11 to drive XWayland windows only";
 
+/// niri runs XWayland through xwayland-satellite, which renders an empty X11
+/// root, so X11 capture is always black and xwayland-satellite tiles X11
+/// override-redirect HUD windows as ordinary tiles. Prefer native Wayland
+/// capture and the layer-shell HUD even while XWayland is reachable.
+fn is_niri(probe: &impl Probe) -> bool {
+    probe
+        .var("NIRI_SOCKET")
+        .is_some_and(|value| !value.trim().is_empty())
+        || probe.var("XDG_CURRENT_DESKTOP").is_some_and(|value| {
+            value
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("niri"))
+        })
+}
+
 /// Native Wayland is capture-only, so a Wayland session that also offers
 /// XWayland keeps using X11 unless the user chose Wayland. That is what
-/// DeskDive did before sessions were detected.
+/// DeskDive did before sessions were detected. niri is the exception: its
+/// XWayland path cannot capture the desktop or present the X11 HUD, so a
+/// Wayland build uses native Wayland capture and the layer-shell HUD instead.
 pub fn control_with(
     probe: &impl Probe,
     session: Session,
@@ -274,6 +294,12 @@ pub fn control_with(
             note: None,
         }),
         Session::Wayland => {
+            if wayland_built && is_niri(probe) {
+                return Ok(Control {
+                    backend: Session::Wayland,
+                    note: matches!(how, How::Detected(_)).then_some(NIRI_NOTE),
+                });
+            }
             // Only a guess is second-guessed. When the user chose Wayland, X11
             // is never consulted: a hung X server must not stall that choice.
             let xwayland = matches!(how, How::Detected(_))
@@ -749,6 +775,42 @@ mod tests {
                     .note
                     .is_some_and(|n| n.contains("--session wayland")),
                 "built={built}"
+            );
+        }
+    }
+
+    #[test]
+    fn niri_uses_native_wayland_instead_of_blank_xwayland_capture() {
+        for key in ["NIRI_SOCKET", "XDG_CURRENT_DESKTOP"] {
+            let mut niri = hyprland();
+            niri.vars.insert(
+                key,
+                if key == "NIRI_SOCKET" {
+                    "/run/user/1000/niri.wayland-1.sock"
+                } else {
+                    "niri"
+                },
+            );
+            let (session, control) = ready(resolve_with(&niri, None, None, true));
+            assert_eq!(
+                (session, control.backend),
+                (Session::Wayland, Session::Wayland),
+                "{key}"
+            );
+            assert!(
+                control.note.is_some_and(|note| note.contains("niri")),
+                "{key}: {:?}",
+                control.note
+            );
+            // An explicit X11 choice still drives XWayland windows.
+            let (_, control) = ready(resolve_with(&niri, Some(Session::X11), None, true));
+            assert_eq!((control.backend, control.note), (Session::X11, None));
+            // A build without Wayland keeps the old XWayland fallback.
+            let (session, control) = ready(resolve_with(&niri, None, None, false));
+            assert_eq!(
+                (session, control.backend),
+                (Session::Wayland, Session::X11),
+                "{key}"
             );
         }
     }
