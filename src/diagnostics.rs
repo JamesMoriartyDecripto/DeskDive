@@ -157,6 +157,34 @@ use url::Url;
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Advertised device types only. A successful read grants no input permissions.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub async fn remote_desktop_device_types() -> Option<u32> {
+    timeout(PROBE_TIMEOUT, async {
+        let bus = zbus::Connection::session().await.ok()?;
+        let reply = bus
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(
+                    "org.freedesktop.portal.RemoteDesktop",
+                    "AvailableDeviceTypes",
+                ),
+            )
+            .await
+            .ok()?;
+        match reply.body().deserialize().ok()? {
+            zbus::Variant::U32(mask) => Some(mask),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProbeFailure {
     #[error("Invalid endpoint")]

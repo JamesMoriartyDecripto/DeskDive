@@ -19,6 +19,16 @@ pub enum FocusMatch<'a> {
     None,
 }
 
+impl<'a> FocusMatch<'a> {
+    pub(super) fn from_candidates(matches: Vec<&'a FocusCandidate>) -> Self {
+        match matches.len() {
+            0 => Self::None,
+            1 => Self::Unique(matches[0]),
+            _ => Self::Ambiguous(matches),
+        }
+    }
+}
+
 /// Extract the executable filename from a Windows or POSIX image path
 /// (for example `C:\Program Files\Google\Chrome\Application\chrome.exe` -> `chrome.exe`).
 pub fn executable_basename(path: &str) -> Option<String> {
@@ -52,7 +62,8 @@ fn title_suffix_matches_lower(title_lower: &str, needle: &str) -> bool {
     false
 }
 
-/// Rank visible window candidates so an exact ID/title, app/process/class name,
+/// An exact window ID wins even if another window displays it as its title.
+/// Otherwise rank visible candidates so an exact title, app/process/class name,
 /// or title suffix wins over incidental substring matches (for example another
 /// app whose title mentions the target), and ties at the best tier are
 /// reported as ambiguous.
@@ -66,6 +77,9 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
     let mut matches: Vec<&'a FocusCandidate> = Vec::new();
 
     for candidate in candidates {
+        if candidate.id.eq_ignore_ascii_case(target) {
+            return FocusMatch::Unique(candidate);
+        }
         let title = candidate.title.trim();
         let title_lower = (!title.is_empty()).then(|| title.to_lowercase());
         let app_lower = candidate
@@ -76,9 +90,7 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
             .class
             .as_deref()
             .map(|class| class.trim().to_lowercase());
-        let tier = if candidate.id.eq_ignore_ascii_case(target)
-            || title_lower.as_deref() == Some(needle.as_str())
-        {
+        let tier = if title_lower.as_deref() == Some(needle.as_str()) {
             Some(0)
         } else if app_lower
             .as_deref()
@@ -127,11 +139,7 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
         }
     }
 
-    match matches.len() {
-        0 => FocusMatch::None,
-        1 => FocusMatch::Unique(matches[0]),
-        _ => FocusMatch::Ambiguous(matches),
-    }
+    FocusMatch::from_candidates(matches)
 }
 
 pub fn format_ambiguous(target: &str, matches: &[&FocusCandidate]) -> String {

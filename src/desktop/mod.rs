@@ -62,6 +62,12 @@ pub fn desktop_for(
 /// On Linux this follows [`crate::session::resolve`], the same decision `doctor`
 /// and the overlay use.
 pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
+    platform_desktop_with_settings(&Default::default())
+}
+
+pub fn platform_desktop_with_settings(
+    _settings: &crate::config::ControlSettings,
+) -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     #[cfg(target_os = "linux")]
     {
         use crate::session::{Outcome, resolve};
@@ -76,6 +82,10 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
                         );
                     }
                     None => {}
+                }
+                #[cfg(feature = "wayland")]
+                if control.backend == crate::session::Session::Wayland {
+                    return Ok(Arc::new(wayland::WaylandDesktop::with_settings(_settings)?));
                 }
                 desktop_for(control.backend)
             }
@@ -113,6 +123,17 @@ pub(crate) const BROWSER_SHORTCUTS: (&str, [&str; 2], [&str; 2]) = if cfg!(targe
     ("Ctrl", ["Alt", "Left"], ["Alt", "Right"])
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextEntryEvidence {
+    Clear,
+    UnknownFocus {
+        application: String,
+        window_id: String,
+    },
+    Protected,
+    Unavailable,
+}
+
 pub trait DesktopBackend: Send + Sync {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
 
@@ -146,6 +167,13 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
+    /// Presentation hit by this wheel sample, as attested at receipt.
+    fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
+        None
+    }
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        Box::pin(async { Ok(TextEntryEvidence::Unavailable) })
+    }
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>>;
     fn capabilities(&self) -> Capabilities;
     /// Native shortcut for pasting the current clipboard contents.
@@ -310,6 +338,23 @@ pub enum Primitive {
 pub enum InputSource {
     Physical,
     Synthetic,
+    ExternalInjected,
+}
+
+impl InputSource {
+    pub fn may_interrupt(self, interrupt_on_external_input: bool) -> bool {
+        match self {
+            Self::Physical => true,
+            Self::Synthetic => false,
+            Self::ExternalInjected => interrupt_on_external_input,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F8Edge {
+    Down,
+    Up,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -323,6 +368,25 @@ pub struct InputEvent {
 }
 
 impl InputEvent {
+    pub(crate) fn is_interrupting_escape(&self, interrupt_on_external_input: bool) -> bool {
+        self.source.may_interrupt(interrupt_on_external_input)
+            && matches!(&self.kind, InputKind::Key { key, pressed: true }
+                if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
+    }
+
+    pub fn f8_edge(&self, conversational_pointing: bool) -> Option<F8Edge> {
+        match &self.kind {
+            InputKind::Key { key, pressed }
+                if conversational_pointing
+                    && self.source == InputSource::Physical
+                    && key.eq_ignore_ascii_case("F8") =>
+            {
+                Some(if *pressed { F8Edge::Down } else { F8Edge::Up })
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn interval_since(&self, earlier: &Self) -> Option<std::time::Duration> {
         match (self.server_time_ms, earlier.server_time_ms) {
             (Some(now), Some(then)) => Some(std::time::Duration::from_millis(
@@ -357,6 +421,7 @@ pub enum InputKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterventionSource {
+    Evdev,
     XInput2,
     Win32LowLevelHook,
     QuartzEventTap,

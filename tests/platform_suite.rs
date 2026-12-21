@@ -616,12 +616,226 @@ printf '\001\200\377\177'"#,
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
-/// Runs only inside a live Wayland session that has its capture tool installed.
-/// Everywhere else it skips itself, as the X11 smoke test does on Wayland-only
-/// machines.
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 mod wayland_tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    // Isolate compositor detection and PATH from the host and other tests.
+    fn run_session(desktop: &str, helpers: &[(&str, &str)]) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in helpers {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .current_dir(dir.path())
+            .env("DESKDIVE_WAYLAND_FIXTURE", desktop)
+            .env("PATH", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_CURRENT_DESKTOP", desktop)
+            .env("WAYLAND_DISPLAY", "missing")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .env_remove("SWAYSOCK");
+        if desktop == "Hyprland" {
+            child.env("HYPRLAND_INSTANCE_SIGNATURE", "fixture");
+        }
+        assert!(child.status().unwrap().success());
+    }
+
+    fn assert_capture_only(d: &dyn DesktopBackend) {
+        assert_eq!(
+            d.capabilities(),
+            Capabilities {
+                capture: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn gnome_and_kwin_fallback_defer_portal_until_capture() {
+        let Ok(session) = std::env::var("DESKDIVE_WAYLAND_FIXTURE") else {
+            for desktop in ["GNOME", "KDE"] {
+                run_session(
+                    desktop,
+                    &[
+                        ("gst-inspect-1.0", "echo portal >> calls; exit 1"),
+                        ("spectacle", "echo spectacle >> calls; exit 1"),
+                    ],
+                );
+            }
+            return;
+        };
+        let d = desktop_for(deskdive::session::Session::Wayland).unwrap();
+        assert_capture_only(&*d);
+        assert!(d.capture_backend().is_some());
+        assert!(d.list_windows().await.unwrap().is_none());
+        assert!(!d.focus_window_by_id("unavailable").await.unwrap());
+        assert!(
+            apply(&*d, 1, Primitive::Move { point: START })
+                .await
+                .is_err()
+        );
+        d.release_all_inputs().await.unwrap();
+        let invalid = CaptureRequest {
+            max_size: Some((1, 0)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            d.observe(invalid).await,
+            Err(DesktopError::InvalidInput(_))
+        ));
+        assert!(!Path::new("calls").exists());
+        let err = d.observe(CaptureRequest::default()).await.unwrap_err();
+        assert!(matches!(err, DesktopError::Unavailable(_)), "{err}");
+        let expected = if session == "GNOME" {
+            "portal\n"
+        } else {
+            "portal\nspectacle\n"
+        };
+        assert_eq!(fs::read_to_string("calls").unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn hyprland_observes_native_pixels_and_focus_without_input() {
+        if std::env::var_os("DESKDIVE_WAYLAND_FIXTURE").is_none() {
+            return run_session(
+                "Hyprland",
+                &[
+                    (
+                        "hyprctl",
+                        r#"test "$1" = -j || exit 1
+case "$2" in
+    monitors|activewindow) exec /bin/cat "$2.json" ;;
+    *) exit 1 ;;
+esac"#,
+                    ),
+                    (
+                        "grim",
+                        r#"test "$1" = -o || exit 1
+if [ "$2" = small ] && [ "$3 $4" != '-s 0.75' ]; then exit 1; fi
+exec /bin/cat "$2.png""#,
+                    ),
+                ],
+            );
+        }
+        fs::write("monitors.json", r#"[
+            {"id":3,"name":"right","width":12,"height":8,"x":3840,"y":0,"scale":1,"transform":1},
+            {"id":1,"name":"left","width":12,"height":12,"x":-10,"y":-5,"scale":1.2,"transform":0,"focused":true},
+            {"id":2,"name":"main","width":4608,"height":12,"x":0,"y":0,"scale":1.2,"transform":0},
+            {"id":4,"name":"small","width":6,"height":12,"x":3860,"y":0,"scale":0.75,"transform":0}
+        ]"#).unwrap();
+        for (name, width, color) in [
+            ("left", 12, 11),
+            ("main", 4608, 22),
+            ("right", 8, 33),
+            ("small", 6, 44),
+        ] {
+            image::RgbaImage::from_pixel(width, 12, image::Rgba([color, 0, 0, 255]))
+                .save(format!("{name}.png"))
+                .unwrap();
+        }
+        fs::write("activewindow.json", r#"{"address":"0xabc","title":"Notes","class":"editor","at":[-8,-4],"size":[5,5],"monitor":1}"#).unwrap();
+        let d = desktop_for(deskdive::session::Session::Wayland).unwrap();
+        let obs = d.observe(CaptureRequest::default()).await.unwrap();
+        assert_capture_only(&*d);
+        assert_eq!(d.capture_backend(), Some("grim"));
+        assert_eq!(
+            obs.bounds,
+            Rect {
+                x: -12,
+                y: -6,
+                width: 4650,
+                height: 18
+            }
+        );
+        assert_eq!(obs.monitors[0].scale_factor, 1.2);
+        assert!(
+            obs.monitors
+                .iter()
+                .all(|m| !m.primary && m.work_area.is_none())
+        );
+        assert_eq!(
+            obs.monitors[2].bounds,
+            Rect {
+                x: 4608,
+                y: 0,
+                width: 8,
+                height: 12
+            }
+        );
+        assert_eq!(obs.frame[(0, 0)][0], 11);
+        assert_eq!(obs.frame[(12 + 4607, 6)][0], 22);
+        assert_eq!(obs.frame[(12 + 4608, 6)][0], 33);
+        assert_eq!(obs.frame[(12 + 4631, 6)][0], 0);
+        assert_eq!(obs.frame[(12 + 4632, 6)][0], 44);
+        assert_eq!(obs.frame[(12, 0)][0], 0);
+        assert_eq!(
+            obs.active_window,
+            Some(WindowInfo {
+                id: "0xabc".into(),
+                title: "Notes".into(),
+                app: Some("editor".into()),
+                bounds: Some(Rect {
+                    x: -10,
+                    y: -5,
+                    width: 6,
+                    height: 6
+                }),
+                editable: None,
+            })
+        );
+        assert!(obs.pointer.is_none());
+        assert!(
+            apply(&*d, obs.observation_id, Primitive::Move { point: START })
+                .await
+                .is_err()
+        );
+        assert!(!d.focus_window_by_id("0xabc").await.unwrap());
+
+        fs::write("activewindow.json", r#"{"address":"0xdef","title":"Mail"}"#).unwrap();
+        let passive = d.observe_passive(CaptureRequest::default()).await.unwrap();
+        assert_eq!(passive.observation_id, 0);
+        let focus = passive.active_window.unwrap();
+        assert_eq!(focus.id, "0xdef");
+        assert_eq!(
+            (focus.app, focus.editable, focus.bounds),
+            (None, None, None)
+        );
+        for unknown in [
+            "{}",
+            r#"{"title":"Notes"}"#,
+            r#"{"address":"0x0","title":"invalid"}"#,
+            "invalid",
+        ] {
+            fs::write("activewindow.json", unknown).unwrap();
+            let frame = d
+                .observe(CaptureRequest {
+                    monitor_id: Some("left".into()),
+                    max_size: None,
+                })
+                .await
+                .unwrap();
+            assert!(frame.active_window.is_none() && frame.pointer.is_none());
+        }
+        // Missing native scale must not turn into 1x or reuse the stale layout.
+        fs::write(
+            "monitors.json",
+            r#"[{"name":"left","width":12,"height":12,"x":-10,"y":-5,"transform":0}]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            d.observe(CaptureRequest::default()).await,
+            Err(DesktopError::Unavailable(_))
+        ));
+    }
 
     #[tokio::test]
     async fn live_wayland_read_only_smoke() {
@@ -908,8 +1122,30 @@ mod x11_tests {
             }
         }
         assert_eq!(scroll, -2);
+        foreign_hud_blocks_root_capture(&conn, root, &d).await;
         isolated_hud(&conn, root, &d).await;
         split_displays(&conn, root, &d).await;
+    }
+
+    // This separate X connection owns no in-process HudRegistration.
+    async fn foreign_hud_blocks_root_capture(conn: &RustConnection, root: Window, d: &X11Desktop) {
+        for name in [
+            b"_DESKDIVE_PILL".as_slice(),
+            b"_DESKDIVE_CANVAS",
+            b"_DESKDIVE_PANEL",
+        ] {
+            let window = test_window(conn, root);
+            let atom = conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+            conn.change_property32(PropMode::REPLACE, window, atom, AtomEnum::CARDINAL, &[1])
+                .unwrap()
+                .check()
+                .unwrap();
+            assert!(matches!(d.observe(Default::default()).await,
+                Err(DesktopError::Unavailable(message)) if message == "Another DeskDive HUD is visible on X11"));
+            conn.unmap_window(window).unwrap().check().unwrap();
+            d.observe(Default::default()).await.unwrap();
+            conn.destroy_window(window).unwrap().check().unwrap();
+        }
     }
 
     async fn split_displays(conn: &RustConnection, root: Window, d: &X11Desktop) {

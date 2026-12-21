@@ -23,6 +23,7 @@ fn os_tags_and_catalog_cover_all_locales() {
         ("es-ES", Locale::Es, "Listo"),
         ("pt_BR", Locale::PtBr, "Pronto"),
         ("ru_RU", Locale::Ru, "Готово"),
+        ("de_DE", Locale::De, "Bereit"),
     ] {
         let catalog = I18nCatalog::from_tag(tag);
         assert_eq!(catalog.locale, locale);
@@ -63,6 +64,133 @@ fn os_tags_and_catalog_cover_all_locales() {
 }
 
 #[test]
+fn system_language_survives_restart_and_ipc_fallback_without_changing_speech() {
+    use clap::Parser;
+    use crossterm::event::KeyCode::{Char, Down, Enter, Home};
+    use deskdive::{
+        cli::Cli,
+        daemon::{IpcRequest, IpcResponse},
+        tui::{Action, Console, detect_config},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    fs::write(
+        &path,
+        "version=1
+[routing]
+speech='voice'
+[providers.voice]
+kind='whisper'
+model='whisper-1'
+transcription_language='es' # hint
+[providers.auto]
+kind='whisper'
+",
+    )
+    .unwrap();
+    let open = || {
+        let cfg = detect_config(&path).unwrap().unwrap();
+        let hud = Cli::parse_from(["deskdive", "ui"]).hud_options(&cfg);
+        Console::open(&path, dir.path(), cfg, &hud)
+    };
+    let mut app = open();
+    for (i, locale) in Locale::ALL.into_iter().enumerate() {
+        app.receive(
+            &IpcRequest::StatusCurrent,
+            Err(std::io::ErrorKind::NotFound.into()),
+        );
+        for key in [Char('4'), Char('l'), Home] {
+            assert_eq!(app.handle(key), Action::None);
+        }
+        for _ in 0..i {
+            assert_eq!(app.handle(Down), Action::None);
+        }
+        assert_eq!(app.handle(Enter), Action::None);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+        assert_eq!(app.settings.locale, locale);
+        app = open();
+        assert_eq!(app.settings.locale, locale);
+        let saved = detect_config(&path).unwrap().unwrap();
+        assert_eq!(saved.ui.locale.as_deref(), Some(locale.tag()));
+        assert_eq!(
+            saved.providers["voice"].transcription_language.as_deref(),
+            Some("es")
+        );
+        assert_eq!(saved.providers["auto"].transcription_language, None);
+    }
+
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("# hint"));
+    for tag in ["de", "en", "xx-Future"] {
+        let reply = json!({"status": {
+            "session": {"state":"paused", "session_id":"test", "generation_id":1,
+                        "scene_revision":0, "next_seq":1},
+            "settings": {"locale":tag}
+        }});
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        let response: IpcResponse = rmp_serde::from_slice(&bytes).unwrap();
+        app.receive(&IpcRequest::StatusCurrent, Ok(response));
+        assert_eq!(
+            app.settings.locale,
+            if tag == "de" { Locale::De } else { Locale::En }
+        );
+        assert_eq!(app.status.as_ref().unwrap().session.pause_cause, None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    }
+    assert_eq!(open().settings.locale, Locale::De);
+}
+
+#[test]
+fn ipc_unknown_locale_falls_back_only_in_received_snapshots() {
+    use deskdive::{
+        control::{PauseCause, ReviewRejection},
+        daemon::IpcResponse,
+    };
+
+    // A future regional variant can share a language with a supported tag.
+    for tag in ["xx-Future", "pt-PT"] {
+        let reply = json!({"status": {
+            "session": {"state":"paused", "session_id":"test", "generation_id":1,
+                        "scene_revision":0, "next_seq":1,
+                        "pause_cause":{"review":"focus_changed"}},
+            "settings": {"locale":tag, "revision":7}
+        }});
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        let IpcResponse::Status(status) = rmp_serde::from_slice(&bytes).unwrap() else {
+            panic!("expected status")
+        };
+        assert_eq!(status.settings.locale, Locale::En, "{tag}");
+        assert_eq!(status.settings.revision, 7);
+        assert_eq!(
+            status.session.pause_cause,
+            Some(PauseCause::Review(ReviewRejection::FocusChanged))
+        );
+    }
+}
+
+#[test]
+fn ipc_locale_updates_accept_known_tags_or_no_change() {
+    use deskdive::daemon::RuntimeSettingsPatch;
+
+    let decode = |patch| {
+        let bytes = rmp_serde::to_vec_named(&patch).unwrap();
+        rmp_serde::from_slice::<RuntimeSettingsPatch>(&bytes).map(|patch| patch.locale)
+    };
+    assert_eq!(decode(json!({})).unwrap(), None);
+    assert_eq!(decode(json!({"locale":null})).unwrap(), None);
+    for locale in Locale::ALL {
+        assert_eq!(
+            decode(json!({"locale":locale.tag()})).unwrap(),
+            Some(locale)
+        );
+    }
+    for tag in ["xx-Future", "pt-PT"] {
+        assert!(decode(json!({"locale":tag})).is_err(), "{tag}");
+    }
+}
+
+#[test]
 fn shaped_prompts_resize_and_wrap_without_losing_text() {
     use cosmic_text::{FontSystem, fontdb};
     use deskdive::i18n::{measure_button_size, measure_width, wrap_text};
@@ -86,6 +214,7 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
             Locale::Es,
             Locale::PtBr,
             Locale::Ru,
+            Locale::De,
         ] {
             let label = I18nCatalog::new(locale).text(MsgKey::ModeGuide);
             assert!(

@@ -7,6 +7,7 @@ pub mod support;
 mod xvfb;
 
 use deskdive::{control::*, desktop::*, models::*, overlay::*, ui_copy::ERR_DRIFT_CANCELLED};
+use fixture::ws;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::pending, poll, stream};
 use serde_json::json;
 use std::{
@@ -254,6 +255,188 @@ async fn submit(control: &ControlHandle, action: Action) -> Result<ResultMsg, Co
         .await
 }
 
+async fn sampled_owner(motor: Arc<dyn Motor>) -> (ControlHandle, Arc<FakeDesktop>) {
+    // Match the view negotiated by the Dexter fixture.
+    let mut display = monitor(0, 101);
+    display.bounds.height = 51;
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![display]).unwrap());
+    let io = harness(vec![]);
+    let owner = start_control(
+        support::config(),
+        desktop.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor,
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    (owner, desktop)
+}
+
+const LEFT_DOWN: Primitive = Primitive::Press {
+    button: MouseButton::Left,
+};
+const LEFT_UP: Primitive = Primitive::Release {
+    button: MouseButton::Left,
+};
+
+fn assert_button_sequence(desktop: &FakeDesktop, expected: &[Primitive]) {
+    // Cleanup clears held buttons without recording a trajectory Release.
+    assert_eq!(
+        desktop
+            .recorded()
+            .into_iter()
+            .filter(|p| !matches!(p, Primitive::Move { .. }))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(desktop.held_buttons().is_empty());
+}
+
+#[tokio::test]
+async fn tied_exact_candidates_never_promote_a_weaker_local_match() {
+    let io = Arc::new(Harness::default());
+    let candidate = |label: &str, x| GroundingCandidate {
+        label: label.into(),
+        point: NormPoint { x, y: 0.5 },
+        bounds: None,
+    };
+    *io.motor_events.lock().unwrap() = Some(vec![MotorEvent::Candidates {
+        observation_id: 1,
+        candidates: vec![
+            candidate("Save button", 0.1),
+            candidate("Save", 0.5),
+            candidate("Save button", 0.9),
+        ],
+    }]);
+    let owner = start_control(
+        support::config(),
+        io.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(LocalDecider::default()),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let result = owner
+        .submit(
+            envelope(&owner.status().await.unwrap()),
+            support::query_click("Save button"),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ControlError::Model(ModelError::Protocol(_)))),
+        "{result:?}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+fn dexter_click_rows(released: bool) -> serde_json::Value {
+    json!([
+        [0.2, 0.5, 0, 0, 0],
+        [0.2, 0.5, 1, 0, 0],
+        [0.2, 0.5, 1, 0, 0],
+        [0.2, 0.5, u8::from(!released), 0, 0]
+    ])
+}
+
+#[tokio::test]
+async fn dexter_click_requires_release_without_step_status() {
+    for (status, released) in [(None, true), (Some("none"), true), (None, false)] {
+        let (tcp, url) = ws::listener().await;
+        let motor = motor::build(&fixture::profile("vla-msgpack", Some(url)), None).unwrap();
+        let (owner, desktop) = sampled_owner(motor).await;
+        let server = async {
+            let (mut socket, sid) = ws::begin(tcp).await;
+            let obs = ws::ack(&mut socket, &sid).await;
+            // Hold the next acknowledgement so no further burst can finish the click.
+            ws::receive(&mut socket, "obs").await;
+            let mut action = ws::actions(&obs, status.unwrap_or("none"));
+            if status.is_none() {
+                action.as_object_mut().unwrap().remove("step_status");
+            }
+            action["rows"] = dexter_click_rows(released);
+            ws::send(&mut socket, action).await;
+            if released {
+                ws::end(&mut socket, &sid).await;
+            } else {
+                socket.close(None).await.unwrap();
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(submit(&owner, clicks(1)), server)
+        })
+        .await
+        .unwrap();
+        if released {
+            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Model(ModelError::Transport(_)))
+            ));
+            assert_button_sequence(&desktop, &[LEFT_DOWN]);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn dexter_double_click_needs_both_releases_across_bursts() {
+    for released in [true, false] {
+        let (tcp, url) = ws::listener().await;
+        let motor = motor::build(&fixture::profile("vla-msgpack", Some(url)), None).unwrap();
+        let (owner, desktop) = sampled_owner(motor).await;
+        let server = async {
+            let (mut socket, sid) = ws::begin(tcp).await;
+            let first = ws::ack(&mut socket, &sid).await;
+            let mut action = ws::actions(&first, "none");
+            action["rows"] = dexter_click_rows(false);
+            ws::send(&mut socket, action).await;
+            for _ in 1..4 {
+                assert_eq!(ws::ack(&mut socket, &sid).await["request"], false);
+            }
+            let second = ws::ack(&mut socket, &sid).await;
+            assert_eq!(second["request"], true);
+            ws::receive(&mut socket, "obs").await;
+            let mut action = ws::actions(&second, if released { "none" } else { "complete" });
+            action["rows"] = dexter_click_rows(released);
+            ws::send(&mut socket, action).await;
+            ws::end(&mut socket, &sid).await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(submit(&owner, clicks(2)), server)
+        })
+        .await
+        .unwrap();
+        if released {
+            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN, LEFT_UP]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Model(ModelError::Protocol(_)))
+            ));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN]);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn click_freezes_press_and_release_and_stops_inside_burst() {
     let counts = if cfg!(target_os = "macos") {
@@ -310,18 +493,48 @@ async fn macos_multi_click_resolves_once_for_native_click_count() {
 
 #[tokio::test(start_paused = true)]
 async fn incomplete_single_click_fails_and_releases_held_button() {
-    let io = harness(vec![
-        samples(vec![row(0, 0.1, true)]),
-        MotorEvent::Finished {
+    for end in [
+        None,
+        Some(MotorEvent::Finished {
             status: MotorStatus::Completed,
-        },
-    ]);
-    let control = io.start().await;
-    assert!(matches!(
-        submit(&control, clicks(1)).await,
-        Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Incomplete click trajectory"
-    ));
-    assert!(io.trace.lock().unwrap().contains(&"release"));
+        }),
+    ] {
+        let mut events = vec![samples(vec![row(0, 0.1, true)])];
+        events.extend(end);
+        let (owner, desktop) = sampled_owner(harness(events)).await;
+        assert!(matches!(
+            submit(&owner, clicks(1)).await,
+            Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Incomplete click trajectory"
+        ));
+        assert_button_sequence(&desktop, &[LEFT_DOWN]);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(start_paused = true)]
+async fn double_click_requires_two_releases_across_bursts() {
+    for complete in [true, false] {
+        let mut second = vec![row(50, 0.2, true), row(55, 0.2, true)];
+        if complete {
+            second.extend([row(60, 0.2, false), row(90, 0.2, true)]);
+        }
+        let (owner, desktop) = sampled_owner(harness(vec![
+            samples(vec![row(0, 0.2, true), row(10, 0.2, false)]),
+            samples(second),
+        ]))
+        .await;
+        let result = submit(&owner, clicks(2)).await;
+        if complete {
+            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN, LEFT_UP]);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Incomplete click trajectory"
+            ));
+            assert_button_sequence(&desktop, &[LEFT_DOWN, LEFT_UP, LEFT_DOWN]);
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -384,6 +597,41 @@ async fn triple_click_updates_interval_from_latest_press() {
             .count(),
         3
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sampled_click_requires_the_requested_button() {
+    let mut right = row(0, 0.2, false);
+    right.state.right = true;
+    for (sampled, press) in [
+        (MouseButton::Left, row(0, 0.2, true)),
+        (MouseButton::Right, right),
+    ] {
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let io = harness(vec![samples(vec![press, row(10, 0.2, false)])]);
+            let (owner, desktop) = sampled_owner(io).await;
+            let action = Action::Click {
+                target: query(),
+                button,
+                count: 1,
+            };
+            let result = submit(&owner, action).await;
+            if button == sampled {
+                assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+                assert_button_sequence(
+                    &desktop,
+                    &[Primitive::Press { button }, Primitive::Release { button }],
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ControlError::Model(ModelError::Protocol(_)))
+                ));
+                assert!(desktop.recorded().is_empty());
+                assert!(desktop.held_buttons().is_empty());
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1215,17 +1463,98 @@ async fn expired_held_drag_burst_aborts_before_moving_pointer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn escape_cancels_a_held_click_or_drag_without_completing_it() {
+    for action in [
+        clicks(1),
+        Action::Drag {
+            from: query(),
+            to: query(),
+        },
+    ] {
+        let io = harness(vec![samples(vec![row(0, 0.2, true), row(200, 0.7, false)])]);
+        let (owner, desktop) = sampled_owner(io).await;
+        let mut events = desktop.events();
+        let mut task = Box::pin(submit(&owner, action));
+        loop {
+            tokio::select! {
+                result = &mut task => panic!("completed before cancellation: {result:?}"),
+                event = events.next() => {
+                    if matches!(event.unwrap().unwrap().kind, InputKind::Button { pressed: true, .. }) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(desktop.held_buttons(), [MouseButton::Left]);
+        desktop.inject_physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        });
+        assert!(matches!(
+            timeout(Duration::from_millis(50), task).await.unwrap(),
+            Err(ControlError::Blocked(SessionState::Paused))
+        ));
+        assert_button_sequence(&desktop, &[LEFT_DOWN]);
+        let stopped = desktop.recorded();
+        advance(Duration::from_millis(200)).await;
+        assert_eq!(desktop.recorded(), stopped);
+    }
+}
+
+#[tokio::test]
+async fn takeover_during_a_dexter_drag_releases_without_finishing() {
+    let (tcp, url) = ws::listener().await;
+    let motor = motor::build(&fixture::profile("vla-msgpack", Some(url)), None).unwrap();
+    let (owner, desktop) = sampled_owner(motor).await;
+    let mut events = desktop.events();
+    let server = async {
+        let (mut socket, sid) = ws::begin(tcp).await;
+        let obs = ws::ack(&mut socket, &sid).await;
+        ws::receive(&mut socket, "obs").await;
+        let mut action = ws::actions(&obs, "none");
+        action["rows"] = json!([
+            [0.2, 0.5, 1, 0, 0],
+            [0.3, 0.5, 1, 0, 0],
+            [0.4, 0.5, 1, 0, 0],
+            [0.5, 0.5, 1, 0, 0]
+        ]);
+        ws::send(&mut socket, action).await;
+        while !matches!(
+            events.next().await.unwrap().unwrap().kind,
+            InputKind::Button { pressed: true, .. }
+        ) {}
+        assert_eq!(desktop.held_buttons(), [MouseButton::Left]);
+        desktop.inject_physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        });
+        ws::end(&mut socket, &sid).await;
+    };
+    let drag = Action::Drag {
+        from: query(),
+        to: query(),
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(submit(&owner, drag), server)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(ControlError::Blocked(SessionState::Paused))
+    ));
+    assert_button_sequence(&desktop, &[LEFT_DOWN]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn drag_completes_on_release_without_trailing_click() {
     let io = harness(vec![
+        samples(vec![row(0, 0.2, true)]),
         samples(vec![
-            row(0, 0.2, true),
             row(20, 0.7, false),
             row(30, 0.9, true),
             row(40, 0.9, false),
         ]),
-        MotorEvent::Finished {
-            status: MotorStatus::Completed,
-        },
     ]);
     let control = io.start().await;
     let res = submit(

@@ -225,7 +225,9 @@ impl BlockRun {
                 return ControlFlow::Break(self.abort(state, reason));
             }
             Err(error) => return ControlFlow::Break(self.abort(state, error.to_string())),
-            Ok(ResultMsg::Block(_)) => unreachable!("elementary step cannot return a block"),
+            Ok(ResultMsg::Block(_) | ResultMsg::StillExported { .. }) => {
+                unreachable!("invalid elementary result")
+            }
         }
         if state == SessionState::Paused {
             return ControlFlow::Break(self.abort(state, super::gate::INEFFECTIVE_REASON.into()));

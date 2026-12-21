@@ -10,7 +10,7 @@ use std::{
 };
 
 use deskdive::{
-    config::MemoryStore,
+    config::{AppConfig, EnvFileStore, MemoryStore},
     control::*,
     desktop::*,
     frame::FrameDelivery,
@@ -214,6 +214,64 @@ async fn old_confirmation_cannot_spend_the_new_review_grant() {
     assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn client_managed_review_keeps_its_pin_and_deadline_after_the_caller_leaves() {
+    use deskdive::host::{Host, LocalHost, PostAction, SubmissionOutcome, SubmitOptions};
+    for reason in [ReviewRejection::TargetChanged, ReviewRejection::Expired] {
+        let io = Arc::new(Harness::default());
+        let owner = io
+            .start_with_config(ControlConfig {
+                execution_mode: ExecutionMode::StepConfirm,
+                ..config()
+            })
+            .await;
+        let reply = LocalHost::new(owner.clone())
+            .submit_with_options(
+                Some(GrantOwner::Mcp),
+                envelope(&owner.status().await.unwrap()),
+                Update::Ready(Action::Click {
+                    target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+                    button: MouseButton::Left,
+                    count: 1,
+                }),
+                SubmitOptions {
+                    post_action: PostAction::ClientManaged,
+                    return_observation: true,
+                },
+            )
+            .await
+            .unwrap();
+        let prompt = io.last_review();
+        assert!(
+            matches!(reply.outcome, SubmissionOutcome::Reviewing(id) if id.0 == prompt.review_id)
+        );
+        assert!(reply.observation.is_none());
+        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: prompt.review_id,
+            presentation_id: prompt.presentation_id,
+            verified_origin: false,
+        }));
+        tokio::time::advance(config().review_timeout - Duration::from_millis(1)).await;
+        let pending = owner.status().await.unwrap();
+        assert_eq!(pending.review_id, Some(prompt.review_id));
+        assert_eq!(pending.grant_owner, Some(GrantOwner::Mcp));
+        assert_eq!(io.last_review(), prompt);
+        assert!(io.applied.lock().unwrap().is_empty());
+
+        if reason == ReviewRejection::Expired {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        } else {
+            io.pixel.store(255, Ordering::Relaxed);
+            io.confirm(prompt.review_id);
+        }
+        let paused = wait_for(SessionState::Paused, &owner).await;
+        assert_eq!(paused.pause_cause, Some(PauseCause::Review(reason)));
+        assert_eq!(paused.grant_owner, None);
+        assert_eq!(paused.review_id, None);
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn ordinary_commands_and_grants_cannot_reactivate_blocked_states() {
     let io = Arc::new(Harness::default());
@@ -283,6 +341,196 @@ impl DesktopBackend for Monitored {
 }
 
 #[tokio::test]
+async fn only_eligible_sources_can_pause_or_stop_and_only_physical_f8_has_edges() {
+    use InputSource::*;
+    for (source, opt_in, interrupts, points) in [
+        (Physical, false, true, false),
+        (Physical, true, true, true),
+        (Synthetic, true, false, false),
+        (ExternalInjected, false, false, false),
+        (ExternalInjected, true, true, false),
+    ] {
+        let io = Arc::new(Harness::default());
+        let owner = io
+            .start_with_config(ControlConfig {
+                interrupt_on_external_input: opt_in,
+                ..config()
+            })
+            .await;
+        let key = |key: &str, pressed| InputEvent {
+            source,
+            at: tokio::time::Instant::now(),
+            server_time_ms: None,
+            kind: InputKind::Key {
+                key: key.into(),
+                pressed,
+            },
+        };
+        assert_eq!(source.may_interrupt(opt_in), interrupts);
+        assert_eq!(
+            key("F8", true).f8_edge(opt_in),
+            points.then_some(F8Edge::Down)
+        );
+        assert_eq!(
+            key("F8", false).f8_edge(opt_in),
+            points.then_some(F8Edge::Up)
+        );
+        assert_eq!(key("Escape", true).f8_edge(opt_in), None);
+        let scroll = InputEvent {
+            kind: InputKind::Scroll { delta: 1 },
+            ..key("F8", false)
+        };
+        assert_eq!(io.review_scroll_owner(&scroll), None);
+        for expected in [SessionState::Paused, SessionState::Terminated] {
+            io.input.push(key("Escape", true));
+            io.input.push(key("Escape", false));
+            let status = owner.status().await.unwrap();
+            assert_eq!(
+                status.state,
+                if interrupts {
+                    expected
+                } else {
+                    SessionState::Ready
+                }
+            );
+            let cause = match (source, status.state) {
+                (Physical, SessionState::Paused) => Some(PauseCause::PhysicalTakeover),
+                (ExternalInjected, SessionState::Paused) => Some(PauseCause::ExternalInput),
+                _ => None,
+            };
+            assert_eq!(status.pause_cause, cause);
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_physical_shortcuts_can_confirm_a_trusted_review() {
+    use InputSource::*;
+    for (source, opt_in) in [
+        (Synthetic, true),
+        (ExternalInjected, false),
+        (ExternalInjected, true),
+        (Physical, true),
+    ] {
+        let io = Arc::new(Harness::default());
+        let desktop = FakeDesktop::new();
+        let backend = Arc::new(Monitored {
+            caps: Capabilities {
+                keyboard_confirmation: true,
+                ..desktop.capabilities()
+            },
+            desktop: desktop.clone(),
+            eof: false.into(),
+        });
+        let owner = start_control(
+            ControlConfig {
+                interrupt_on_external_input: opt_in,
+                ..config()
+            },
+            backend,
+            io.clone(),
+            None,
+            models(&io),
+        )
+        .await
+        .unwrap();
+        owner
+            .submit(
+                envelope(&owner.status().await.unwrap()),
+                Update::Ready(Action::Key {
+                    chord: vec!["Delete".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        let mut outcomes = owner.review_outcomes();
+        desktop.inject(
+            source,
+            InputKind::Key {
+                key: "Ctrl+Enter".into(),
+                pressed: true,
+            },
+        );
+        match source {
+            Physical => assert!(
+                timeout(Duration::from_secs(3), outcomes.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .is_ok()
+            ),
+            ExternalInjected if opt_in => {
+                assert_eq!(
+                    owner.status().await.unwrap().pause_cause,
+                    Some(PauseCause::ExternalInput)
+                );
+            }
+            Synthetic | ExternalInjected => {
+                assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+                desktop.inject(
+                    source,
+                    InputKind::Key {
+                        key: "Ctrl".into(),
+                        pressed: true,
+                    },
+                );
+                assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+                desktop.inject_physical(InputKind::Key {
+                    key: "Enter".into(),
+                    pressed: true,
+                });
+                assert_eq!(
+                    owner.status().await.unwrap().pause_cause,
+                    Some(PauseCause::PhysicalTakeover)
+                );
+            }
+        }
+        assert_eq!(desktop.recorded().is_empty(), source != Physical);
+    }
+}
+
+#[tokio::test]
+async fn capture_only_monitor_eof_preserves_observation_without_authorizing_input() {
+    let io = Arc::new(Harness::default());
+    let desktop = FakeDesktop::new();
+    let backend = Arc::new(Monitored {
+        caps: Capabilities {
+            capture: true,
+            ..Default::default()
+        },
+        desktop: desktop.clone(),
+        eof: true.into(),
+    });
+    let owner = start_control(config(), backend, io.clone(), None, models(&io))
+        .await
+        .unwrap();
+    owner.observe(Default::default()).await.unwrap();
+    let status = owner.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    assert_eq!(status.pause_cause, None);
+    assert!(matches!(
+        owner
+            .reset_session(SessionResetReason::UserRequested)
+            .await
+            .unwrap(),
+        SessionResetOutcome::Reset { .. }
+    ));
+    let status = owner.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    owner.observe(Default::default()).await.unwrap();
+    let status = owner.status().await.unwrap();
+    assert!(
+        owner
+            .submit(envelope(&status), text("blocked"))
+            .await
+            .is_err()
+    );
+    assert!(desktop.recorded().is_empty());
+    assert_eq!(owner.status().await.unwrap().review_id, None);
+}
+
+#[tokio::test]
 async fn monitor_eof_needs_reconnection_physical_proof_then_resume() {
     let io = Arc::new(Harness::default());
     let desktop = FakeDesktop::new();
@@ -291,14 +539,35 @@ async fn monitor_eof_needs_reconnection_physical_proof_then_resume() {
         desktop: desktop.clone(),
         eof: true.into(),
     });
-    let owner = start_control(config(), backend, io.clone(), None, models(&io))
-        .await
-        .unwrap();
+    let owner = start_control(
+        ControlConfig {
+            interrupt_on_external_input: true,
+            conversational_pointing: true,
+            ..config()
+        },
+        backend,
+        io.clone(),
+        None,
+        models(&io),
+    )
+    .await
+    .unwrap();
     let paused = wait_for(SessionState::Paused, &owner).await;
+    assert_eq!(paused.pause_cause, Some(PauseCause::MonitorLost));
     assert!(owner.resume().await.is_err());
     owner.reconnect_monitor().await.unwrap();
     let motion = InputKind::Motion { dx: 1., dy: 0. };
     desktop.inject_synthetic(motion.clone());
+    assert!(owner.resume().await.is_err());
+    desktop.inject(InputSource::ExternalInjected, motion.clone());
+    assert!(owner.resume().await.is_err());
+    desktop.inject(
+        InputSource::ExternalInjected,
+        InputKind::Key {
+            key: "F8".into(),
+            pressed: true,
+        },
+    );
     assert!(owner.resume().await.is_err());
     desktop.inject_physical(motion);
     assert_eq!(owner.status().await.unwrap().state, SessionState::Paused);
@@ -354,8 +623,7 @@ async fn intervention_capability_and_live_input_monitor_are_independent_prerequi
     }
 }
 
-#[tokio::test]
-async fn paused_reload_retains_the_snapshot_until_the_next_dialogue() {
+fn isolated_memory(test: &str) -> Option<(ControlConfig, MemoryStore)> {
     const CHILD: &str = "DESKDIVE_CONTROL_MEMORY_HOME";
     if std::env::var_os(CHILD).is_none() {
         let root = tempfile::tempdir().unwrap();
@@ -364,21 +632,15 @@ async fn paused_reload_retains_the_snapshot_until_the_next_dialogue() {
                 .env("HOME", root.path())
                 .env("USERPROFILE", root.path())
                 .env(CHILD, root.path())
-                .args([
-                    "--exact",
-                    "paused_reload_retains_the_snapshot_until_the_next_dialogue",
-                    "--test-threads=1",
-                    "-q"
-                ])
+                .args(["--exact", test, "--test-threads=1", "-q"])
                 .status()
                 .unwrap()
                 .success()
         );
-        return;
+        return None;
     }
     let home = std::env::home_dir().unwrap();
     assert_eq!(home.as_os_str(), std::env::var_os(CHILD).unwrap());
-    let io = Arc::new(Harness::default());
     let mut cfg = config();
     cfg.memory.enabled = true;
     let store = MemoryStore::new(
@@ -386,6 +648,17 @@ async fn paused_reload_retains_the_snapshot_until_the_next_dialogue() {
         &cfg.memory.profile,
     )
     .unwrap();
+    Some((cfg, store))
+}
+
+#[tokio::test]
+async fn paused_reload_retains_the_snapshot_until_the_next_dialogue() {
+    let Some((cfg, store)) =
+        isolated_memory("paused_reload_retains_the_snapshot_until_the_next_dialogue")
+    else {
+        return;
+    };
+    let io = Arc::new(Harness::default());
     let owner = io.start_with_config(cfg).await;
     owner.pause().await.unwrap();
     let snapshot = store
@@ -419,6 +692,370 @@ fn telemetry() -> (ControlRuntime, mpsc::UnboundedReceiver<TelemetryEvent>) {
         },
         rx,
     )
+}
+
+async fn without_brain(
+    io: &Arc<Harness>,
+    cfg: ControlConfig,
+    runtime: ControlRuntime,
+) -> ControlHandle {
+    let root = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(root.path().join("env"));
+    let mut bundle = routing::build_models_for_app(&AppConfig::default(), &store).unwrap();
+    if io.capabilities.speech_input {
+        bundle.speech = io.clone();
+        bundle.capabilities.speech_input = true;
+    }
+    ControlHandle::start_with_runtime(
+        cfg,
+        io.clone(),
+        io.clone(),
+        Some(io.clone()),
+        bundle,
+        runtime,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn disabled_brain_keeps_remember_local_and_explicit() {
+    let Some((cfg, store)) = isolated_memory("disabled_brain_keeps_remember_local_and_explicit")
+    else {
+        return;
+    };
+    let io = Arc::new(Harness::default());
+    let owner = without_brain(&io, cfg, ControlRuntime::default()).await;
+    let before = owner.status().await.unwrap();
+    assert!(matches!(
+        owner
+            .command_with_origin(CommandOrigin::Mcp, "remember remote note".into())
+            .await,
+        Err(ControlError::InvalidRequest(_))
+    ));
+    owner.command("remember local note".into()).await.unwrap();
+    assert_eq!(store.load().unwrap().text, "local note");
+    assert_eq!(owner.status().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn legacy_disabled_brain_with_timeout_is_rejected_before_turn() {
+    let routes = RoutingConfig::from_toml_str(
+        r#"
+[routing]
+brain = "off"
+speech = "disabled"
+motor = "direct"
+verify = "os"
+[profiles.off]
+adapter = "disabled"
+timeout_secs = 7
+"#,
+    )
+    .unwrap();
+    let io = Arc::new(Harness::default());
+    let owner = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        None,
+        routing::build_models(&routes).unwrap(),
+    )
+    .await
+    .unwrap();
+    let before = owner.status().await.unwrap();
+    assert!(matches!(
+        owner.command("describe this window".into()).await,
+        Err(ControlError::Model(ModelError::Unavailable(_)))
+    ));
+    assert_eq!(owner.status().await.unwrap(), before);
+    assert_eq!(io.captures.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn attached_disabled_brain_rejects_before_contending_for_the_mcp_grant() {
+    use deskdive::{
+        daemon::{DaemonServer, IpcRequest, IpcResponse},
+        telemetry::JsonlLedger,
+    };
+    let io = Arc::new(Harness::default());
+    let owner = without_brain(&io, config(), ControlRuntime::default()).await;
+    let root = tempfile::tempdir().unwrap();
+    let server = DaemonServer::new(
+        owner.clone(),
+        io.clone(),
+        root.path().join("settings.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(root.path().join("ledger")).unwrap(),
+    )
+    .unwrap();
+    let grant = owner
+        .acquire_grant(GrantOwner::Mcp, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = owner.status().await.unwrap();
+    let response = server
+        .request(IpcRequest::Prompt {
+            text: "describe the screen".into(),
+        })
+        .await;
+    assert!(
+        matches!(&response, IpcResponse::Error { code, .. } if code == "brain_disabled"),
+        "{response:?}"
+    );
+    assert_eq!(owner.status().await.unwrap(), before);
+    owner.release_grant(grant.id).await.unwrap();
+    assert!(matches!(
+        server
+            .request(IpcRequest::Prompt {
+                text: "scroll down".into()
+            })
+            .await,
+        IpcResponse::CommandOutcome(CommandOutcome::Completed)
+    ));
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn disabled_brain_rejects_prompts_without_a_turn_or_grant_loss() {
+    let io = Arc::new(Harness::default());
+    let (runtime, mut records) = telemetry();
+    let owner = without_brain(&io, config(), runtime).await;
+    let grant = owner
+        .acquire_grant(GrantOwner::Mcp, None)
+        .await
+        .unwrap()
+        .unwrap();
+    owner.observe(Default::default()).await.unwrap();
+    let before = owner.status().await.unwrap();
+    let result = owner
+        .command_with_origin(CommandOrigin::Mcp, "describe this window".into())
+        .await;
+    assert_eq!(owner.status().await.unwrap(), before);
+    assert!(matches!(
+        result,
+        Err(ControlError::Model(ModelError::Unavailable(_)))
+    ));
+    assert_eq!(
+        owner.acquire_grant(GrantOwner::Cli, None).await.unwrap(),
+        Err(GrantOwner::Mcp)
+    );
+    owner.release_grant(grant.id).await.unwrap();
+    assert_eq!(owner.status().await.unwrap().grant_owner, None);
+
+    owner.command("scroll down".into()).await.unwrap();
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Scroll { delta: -3, .. })]
+    ));
+    let TelemetryEvent::History(record) = timeout(Duration::from_secs(2), records.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("missing instant command history")
+    };
+    assert_eq!(record.turn_id, 1);
+    assert!(matches!(record.steps.steps(), [step] if step.action == HistoryAction::Scroll));
+}
+
+#[tokio::test]
+async fn disabled_brain_reports_editor_rejection_after_explicit_resume() {
+    let io = Arc::new(Harness::default());
+    let owner = without_brain(&io, config(), ControlRuntime::default()).await;
+    owner.begin_edit().await.unwrap();
+    let editing = owner.status().await.unwrap();
+    assert!(matches!(
+        owner.command("describe this window".into()).await,
+        Err(ControlError::Blocked(SessionState::Editing))
+    ));
+    let mut events = owner.events().await.unwrap();
+    io.hud
+        .push(OverlayEvent::SubmitCommand("describe this window".into()));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), events.recv()).await.unwrap(),
+        Ok(SessionEvent::Error(message)) if message.contains("No brain selected")
+    ));
+    let ready = owner.status().await.unwrap();
+    assert_eq!(
+        ready,
+        ControlStatus {
+            state: SessionState::Ready,
+            ..editing
+        }
+    );
+    assert!(matches!(
+        owner.reset_session(SessionResetReason::UserRequested).await.unwrap(),
+        SessionResetOutcome::Reset { session_id, .. } if session_id != ready.session_id
+    ));
+    owner.stop().await.unwrap();
+    assert!(matches!(
+        owner.command("describe this window".into()).await,
+        Err(ControlError::Blocked(SessionState::Terminated))
+    ));
+}
+
+#[tokio::test]
+async fn disabled_brain_keeps_listening_without_claiming_a_voice_grant() {
+    let io = Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            speech_input: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let owner = without_brain(&io, config(), ControlRuntime::default()).await;
+    let listening = owner.status().await.unwrap();
+    assert_eq!(listening.state, SessionState::Listening);
+    let mut events = owner.events().await.unwrap();
+    io.microphones.lock().unwrap()[0]
+        .unbounded_send(vec![3])
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), events.recv()).await.unwrap(),
+        Ok(SessionEvent::Error(message)) if message.contains("No brain selected")
+    ));
+    assert_eq!(owner.status().await.unwrap(), listening);
+    assert_eq!(io.captures.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn disabled_brain_preserves_browser_shortcuts_only_with_live_browser_focus() {
+    let io = Arc::new(Harness::default());
+    let desktop = Arc::new(FakeDesktop::new());
+    let owner = start_control(
+        config(),
+        desktop.clone(),
+        io,
+        None,
+        routing::build_models(&RoutingConfig::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    desktop.set_active_window(Some(WindowInfo {
+        id: "browser".into(),
+        app: Some("Firefox".into()),
+        title: "Inbox".into(),
+        editable: None,
+        bounds: None,
+    }));
+    assert_eq!(
+        owner
+            .command_with_origin(CommandOrigin::Cli, "next tab".into())
+            .await
+            .unwrap(),
+        CommandOutcome::Completed
+    );
+    assert!(matches!(
+        desktop.recorded().as_slice(),
+        [Primitive::Key { chord }] if chord == &["Ctrl", "Tab"]
+    ));
+
+    desktop.set_active_window(None);
+    let ready = owner.status().await.unwrap();
+    assert!(matches!(
+        owner.command("next tab".into()).await,
+        Err(ControlError::Model(ModelError::Unavailable(_)))
+    ));
+    assert_eq!(owner.status().await.unwrap(), ready);
+    assert_eq!(desktop.recorded().len(), 1);
+}
+
+#[tokio::test]
+async fn disabled_brain_browser_focus_check_yields_to_physical_takeover() {
+    let io = Arc::new(Harness {
+        stall_capture: true.into(),
+        ..Default::default()
+    });
+    let owner = without_brain(&io, config(), ControlRuntime::default()).await;
+    let client = owner.clone();
+    let pending = tokio::spawn(async move { client.command("next tab".into()).await });
+    timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"capturing") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    io.physical(InputKind::Motion { dx: 40., dy: 0. });
+    let paused = wait_for(SessionState::Paused, &owner).await;
+    assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert!(pending.await.unwrap().is_err());
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_brain_preserves_running_mcp_work_until_physical_takeover() {
+    let io = Arc::new(Harness::default());
+    let owner = without_brain(&io, config(), ControlRuntime::default()).await;
+    let proposal = envelope(&owner.status().await.unwrap());
+    let client = owner.clone();
+    let pending = tokio::spawn(async move {
+        client
+            .submit_with_owner(GrantOwner::Mcp, proposal, text("slow"))
+            .await
+    });
+    let running = wait_for(SessionState::Running, &owner).await;
+    assert_eq!(running.grant_owner, Some(GrantOwner::Mcp));
+    let captures = io.captures.load(Ordering::Relaxed);
+    assert!(matches!(
+        owner.command("describe the screen".into()).await,
+        Err(ControlError::Model(ModelError::Unavailable(_)))
+    ));
+    assert!(matches!(
+        owner
+            .command_with_origin(CommandOrigin::CommittedSpeech, "next tab".into())
+            .await,
+        Err(ControlError::Busy(GrantOwner::Mcp))
+    ));
+    assert_eq!(io.captures.load(Ordering::Relaxed), captures);
+    assert_eq!(owner.status().await.unwrap(), running);
+    assert!(!pending.is_finished());
+
+    io.physical(InputKind::Motion { dx: 40., dy: 0. });
+    let paused = wait_for(SessionState::Paused, &owner).await;
+    assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert_eq!(paused.grant_owner, None);
+    assert_ne!(paused.execution_epoch, running.execution_epoch);
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(ControlError::Blocked(SessionState::Paused))
+    ));
+    for command in ["describe the screen", "scroll down"] {
+        assert!(matches!(
+            owner.command(command.into()).await,
+            Err(ControlError::Blocked(SessionState::Paused))
+        ));
+    }
+    assert_eq!(owner.status().await.unwrap(), paused);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_brain_preserves_pending_mcp_review() {
+    let io = Arc::new(Harness::default());
+    let owner = without_brain(&io, config(), ControlRuntime::default()).await;
+    let proposal = envelope(&owner.status().await.unwrap());
+    let delete = Update::Ready(Action::Key {
+        chord: vec!["Delete".into()],
+    });
+    owner
+        .submit_with_owner(GrantOwner::Mcp, proposal, delete)
+        .await
+        .unwrap();
+    let review = owner.status().await.unwrap();
+    assert_eq!(review.grant_owner, Some(GrantOwner::Mcp));
+    assert!(matches!(
+        owner.command("describe the screen".into()).await,
+        Err(ControlError::Blocked(SessionState::Reviewing))
+    ));
+    assert_eq!(owner.status().await.unwrap(), review);
+    owner
+        .cancel_review(review.review_id.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(owner.status().await.unwrap().grant_owner, None);
 }
 
 #[tokio::test]

@@ -20,12 +20,26 @@ motor = "direct"
 verify = { provider = "shared", model = "deepseek-reasoner" }
 
 [control]
+# execution_mode = "standard"  # standard, step_confirm, dry_run, guide
 model_timeout_secs = 60
 action_block_enabled = false
+unknown_text_focus = "block"
+interrupt_on_external_input = false
+wayland_monitor = false
+wayland_restore_token = false
 
 [ui]
 locale = "en"
+hud_style = "pill"
+hud_anchor = "top-right"
 hud_scale = 1.0
+share_annotations = false
+
+# Still Export is off by default. Set dir to allow the Brain to request
+# save_screenshot in standard or step_confirm (one frame per turn).
+# Each save shows a local notice and needs approval in step_confirm.
+# [screenshots]
+# dir = "/path/to/saved-stills"
 
 # --- Optional provider templates (uncomment and select in [routing]) ---
 
@@ -49,6 +63,9 @@ hud_scale = 1.0
 # endpoint = "https://api.example.com/v1"
 # model = "<your-model-id>"
 # api_key_env = "OPENAI_API_KEY"
+# vision_max_edge = 1280
+# [providers.openai_compat.http_headers]
+# x-project = "desktop"
 
 # Anthropic Messages (explicit model ID required):
 # `thinking = true` enables manual extended thinking with a token budget for
@@ -86,10 +103,14 @@ hud_scale = 1.0
 
 # Local / OpenAI-compatible Whisper STT (whisper.cpp, faster-whisper, LocalAI):
 # Set speech = "whisper" and pair with any brain.
+# `transcription_language` is sent on Speech requests only (independent of [ui] locale).
 # [providers.whisper]
 # kind = "openai-transcribe"
 # endpoint = "http://127.0.0.1:8080/v1"
 # model = "whisper-1"
+# transcription_language = "en"
+# [providers.whisper.http_headers]
+# x-project = "desktop"
 
 # Local grounding worker (one GPU worker at a time; test before enabling clicks):
 # [providers.grounder]

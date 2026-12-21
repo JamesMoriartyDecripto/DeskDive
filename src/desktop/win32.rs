@@ -7,12 +7,16 @@ mod launcher;
 
 use std::{
     io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
     sync::{Mutex, OnceLock},
 };
 use windows_sys::{
     Win32::{
-        Foundation::{GetLastError, HWND, LPARAM, RECT, SetLastError},
+        Foundation::{
+            GetLastError, HANDLE, HWND, LPARAM, RECT, SetLastError, WAIT_ABANDONED, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -25,9 +29,16 @@ use windows_sys::{
 
 use super::*;
 use gdi::{Dib, PhysicalPixels};
-pub(crate) use input::{is_own_input, take_overlay_press};
+pub(crate) use input::{ReviewScrollHit, is_own_input, take_overlay_press, take_overlay_wheel};
 
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("DeskDive.Pill");
+/// Published by the HUD only for a displayed scrollable trusted card.
+/// Clear on hide, replacement or withdrawal. Ordinary Pill and Panel hits never qualify.
+pub(crate) static REVIEW_SCROLL_HIT: Mutex<Option<ReviewScrollHit>> = Mutex::new(None);
+
+pub(crate) type HideHook = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+pub(crate) static VISIBILITY_HOOK: Mutex<Option<HideHook>> = Mutex::new(None);
+
 // Back-to-back VK_PACKET bursts drop or repeat characters in Win11 Notepad; 5 ms still fails, 10 ms holds, 15 ms adds margin.
 const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(15);
 
@@ -36,6 +47,7 @@ pub struct Win32Desktop {
     core: Arc<DesktopCore>,
     capabilities: Capabilities,
     keys: Arc<Mutex<input::Keys>>,
+    scroll_owners: Arc<Mutex<input::ScrollOwners>>,
     launcher: Arc<launcher::Launcher>,
 }
 
@@ -60,18 +72,21 @@ impl Win32Desktop {
                 }),
             },
             keys: Arc::default(),
+            scroll_owners: Arc::default(),
             launcher: Arc::new(launcher::Launcher::discover()),
         };
         desktop.monitors()?;
         // Probe the actual input desktop. A service may have display metrics
         // but no permission to read pixels from the interactive session.
-        Dib::capture(Rect {
+        if let Err(error) = Dib::capture(Rect {
             x: 0,
             y: 0,
             width: 1,
             height: 1,
-        })
-        .map_err(|error| DesktopError::Unavailable(error.to_string()))?;
+        }) && error.kind() != io::ErrorKind::WouldBlock
+        {
+            return Err(DesktopError::Unavailable(error.to_string()));
+        }
         Ok(desktop)
     }
 
@@ -138,13 +153,48 @@ fn monitor_info(monitor: HMONITOR) -> Result<MonitorInfo, DesktopError> {
     })
 }
 
-pub(crate) fn exclude_from_capture(hwnd: HWND) -> bool {
-    let mut actual = WDA_NONE;
-    unsafe {
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
-            && GetWindowDisplayAffinity(hwnd, &mut actual) != 0
-            && actual == WDA_EXCLUDEFROMCAPTURE
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(attributes: *const std::ffi::c_void, owner: i32, name: PCWSTR) -> HANDLE;
+    fn WaitForSingleObject(handle: HANDLE, milliseconds: u32) -> u32;
+    fn ReleaseMutex(handle: HANDLE) -> i32;
+}
+
+/// Owned by the HUD thread while any unprotected window is visible, or by
+/// the capture thread through GdiFlush. A remap can wait out an in-flight
+/// blit even when its async caller has already cancelled.
+pub(crate) struct CaptureGuard(OwnedHandle);
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
     }
+}
+
+pub(crate) fn reserve_clean_capture() -> io::Result<CaptureGuard> {
+    let handle = unsafe { CreateMutexW(null(), 0, w!("Local\\DeskDive.PassiveAnnotations")) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateMutexW returned a non-null handle owned by this caller.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 1000) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(CaptureGuard(handle)),
+        WAIT_TIMEOUT => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Clean capture unavailable while another DeskDive window or capture is active",
+        )),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub(crate) fn exclude_from_capture(hwnd: HWND) -> bool {
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 && capture_excluded(hwnd) }
+}
+
+pub(crate) fn capture_excluded(hwnd: HWND) -> bool {
+    let mut actual = WDA_NONE;
+    unsafe { GetWindowDisplayAffinity(hwnd, &mut actual) != 0 && actual == WDA_EXCLUDEFROMCAPTURE }
 }
 
 fn probe_exclusion() -> bool {
@@ -254,7 +304,24 @@ impl Driver for Win32Desktop {
     }
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        Dib::capture(bounds).map_err(backend)
+        // The blocking reader can outlive a cancelled observe() future. Nest
+        // its own acknowledgement with Work/Watcher, also covering direct reads.
+        let hook = VISIBILITY_HOOK.lock().unwrap().clone();
+        let read = || {
+            Dib::capture(bounds).map_err(|e| {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    DesktopError::Unavailable(e.to_string())
+                } else {
+                    backend(e)
+                }
+            })
+        };
+        let Some(hook) = hook else { return read() };
+        let result = hook(true)
+            .map_err(DesktopError::Unavailable)
+            .and_then(|()| read());
+        hook(false).map_err(DesktopError::Unavailable)?;
+        result
     }
 
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
@@ -325,7 +392,12 @@ impl Driver for Win32Desktop {
     }
 
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        input::events()
+        input::events(self.scroll_owners.clone())
+    }
+
+    fn review_scroll_owner(&self, event: &InputEvent) -> Option<u64> {
+        let displayed = *REVIEW_SCROLL_HIT.lock().ok()?;
+        self.scroll_owners.lock().ok()?.take(event, displayed)
     }
 
     fn caps(&self) -> Capabilities {

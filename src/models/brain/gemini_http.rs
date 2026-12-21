@@ -40,12 +40,20 @@ impl GeminiHttp {
         motor: MotorMode,
         vision: Vision,
     ) -> Result<Self, ModelError> {
+        let (codec, transport) = Self::wire(profile, key)?;
+        Self::create(codec, transport, profile, motor, vision)
+    }
+
+    pub(in crate::models) fn wire(
+        profile: &ProfileConfig,
+        key: Option<&str>,
+    ) -> Result<(Gemini, Transport), ModelError> {
         let model = profile
             .model_id()
             .ok_or_else(|| ModelError::Config("Gemini HTTP requires a model".into()))?;
         let url = endpoint(profile.endpoint_url()?, &model);
         let transport = Transport::new(&url, key, "x-goog-api-key")?;
-        Self::create(Gemini, transport, profile, motor, vision)
+        Ok((Gemini, transport))
     }
 }
 

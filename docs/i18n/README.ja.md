@@ -24,7 +24,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1"><img alt="Release v0.4.1" src="https://img.shields.io/badge/release-v0.4.1-D94E28?style=flat-square"></a>
+  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.2"><img alt="Release v0.4.2" src="https://img.shields.io/badge/release-v0.4.2-D94E28?style=flat-square"></a>
   <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="../../skills/deskdive/SKILL.md"><img alt="Works with Claude Code, Codex, OpenCode, Cursor" src="https://img.shields.io/badge/works%20with-Claude%20Code%20|%20Codex%20|%20OpenCode%20|%20Cursor-111214?style=flat-square"></a>
@@ -68,17 +68,17 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 公式のビルド済みバイナリと `SHA256SUMS` は [GitHub Releases](https://github.com/lymvista/DeskDive/releases) のみで公開され、[lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/) に掲載されています。サードパーティのダウンロードサイトやコミュニティ管理のパッケージは非公式であり、古いリリースを指している場合があります。実行前に公式リリースの `SHA256SUMS` と照合してください。
 
 <details>
-<summary>v0.4.1 バイナリ直リンクと各プラットフォームの初回設定</summary>
+<summary>v0.4.2 バイナリ直リンクと各プラットフォームの初回設定</summary>
 
 | プラットフォーム | アーカイブ（`SHA256SUMS` 同梱） | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: Authenticode 署名前のため、[`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS) を確認のうえ SmartScreen が表示された場合は「詳細情報 -> 実行」を選択してください。
+- **Windows**: Authenticode 署名前のため、[`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS) を確認のうえ SmartScreen が表示された場合は「詳細情報 -> 実行」を選択してください。
 - **macOS**: 検証後に `xattr -d com.apple.quarantine "$(command -v deskdive)"` を実行し、画面収録とアクセシビリティを許可してください。詳細は [docs/macos.md](../macos.md)。
 - **Linux X11 / Wayland**: `--features wayland` を含み、Ubuntu 24.04（`GLIBC 2.39`）基準です。KDE Plasma は初回に `deskdive register` を実行してください。詳細は [docs/wayland.md](../wayland.md)。
 
@@ -90,7 +90,7 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 
 | 用途 | 開始コマンド | できること |
 | --- | --- | --- |
-| **単体デスクトップアシスタント** | `deskdive ui`<br>`deskdive run --text-only` | 3 ステップの初回ウィザード、7 言語 UI（ロシア語対応）、4 画面コンソール（Live / Models / Activity / System）、任意のローカル画面録画に対応。 |
+| **単体デスクトップアシスタント** | `deskdive ui`<br>`deskdive run --text-only` | 3 ステップの初回ウィザード、8 言語 UI（ドイツ語・ロシア語対応）、4 画面コンソール（Live / Models / Activity / System）、任意のローカル画面録画に対応。 |
 | **Coding Agent への MCP 接続** | `deskdive connect claude-code`<br><sub>他: `codex`、`opencode`、`cursor`、`antigravity`</sub> | `deskdive mcp` の 6 ツール（`desktop_observe`、`desktop_act`、`overlay_annotate`、`session_status`、`session_resume`、`session_stop`）を非破壊で登録。 |
 | **スクリプト CLI・ローカル ACP** | `deskdive doctor --json`<br>`deskdive uplink list` | 19 コマンド（`record` を含む、すべて `--json` 対応）と、`qwen`、`gemini`、`claude-agent-acp`、`codex-acp`、`qodercli` などのローカル ACP 連携。 |
 
@@ -125,7 +125,7 @@ DeskDive は、入口層（`ui` / `cli` / `mcp` / `uplink` / ネイティブ HUD
 | **モデル** | 5 ロール構成で任意モデル | OpenAI モデルのみ |
 | **対応 OS** | Linux（X11 / Wayland）・macOS・Windows | macOS / Windows の ChatGPT アプリ（Linux 非対応） |
 | **配布・費用** | ~10–14 MB 単一バイナリ、ローカル $0 または BYO キー | ChatGPT Pro（`$100–$500/月`）または Business Premium（`$125/月`）。Plus / Business Standard は 2027 年 1 月 2 日まで週 1 時間限定 |
-| **連携形態** | TUI（7 言語）、19 コマンド CLI（`--json`）、MCP、ローカル ACP | コンシューマ向けデスクトップ UI |
+| **連携形態** | TUI（8 言語）、19 コマンド CLI（`--json`）、MCP、ローカル ACP | コンシューマ向けデスクトップ UI |
 
 *2026 年 12 月 20 日時点の比較です。*
 
@@ -148,4 +148,4 @@ DeskDive は、入口層（`ui` / `cli` / `mcp` / `uplink` / ネイティブ HUD
 
 - **ガイド**: [アーキテクチャ](../architecture.md) · [設定（`v1`・`v0.3` 移行）](../configuration.md) · [CLI・TUI・ACP](../cli-and-tui.md) · [ベンチマークと制限](../benchmarks.md) · [macOS](../macos.md) · [Wayland / X11](../wayland.md)
 - **Web・AI インデックス**: [Website](https://lymvista.github.io/DeskDive/) · [v0.4.0 設計ノート（7 言語）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
-- **コミュニティ**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [コード署名ポリシー](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+- **コミュニティ**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md) · [コード署名ポリシー](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)

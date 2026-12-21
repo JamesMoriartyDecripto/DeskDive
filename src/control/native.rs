@@ -55,6 +55,71 @@ pub(super) fn verify_focused_window_id(observation: &Observation, expected_id: &
     }
 }
 
+/// ShellExecute can start a process or hand off to an existing one. Pin the
+/// first unique process match and never switch windows or repeat the launch.
+pub(super) async fn reconcile_foreground(
+    work: &mut work::Work,
+    target: &str,
+    receipt: Receipt,
+) -> Result<Evidence, ControlError> {
+    use crate::desktop::{FocusMatch, win32_plan};
+
+    work.last = None;
+    work.ctx.deadline = work
+        .ctx
+        .deadline
+        .min(receipt.completed_at + Duration::from_secs(5));
+    let poll = || async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok::<_, DesktopError>(())
+    };
+    let id = loop {
+        let windows = work
+            .wait(work.desktop.list_windows())
+            .await?
+            .ok_or_else(|| DesktopError::Unavailable("Window enumeration unavailable".into()))?;
+        match win32_plan::pick_launch_window(&windows, target)? {
+            FocusMatch::Unique(window) => break window.id.clone(),
+            FocusMatch::Ambiguous(_) => {
+                return Err(DesktopError::Backend("Ambiguous launch window".into()).into());
+            }
+            FocusMatch::None => work.wait(poll()).await?,
+        }
+    };
+
+    let mut activated = false;
+    loop {
+        let frame = work.capture_raw(work.capture_request.clone(), None).await?;
+        // Let the owner process takeover queued during capture or HUD restore
+        // before we request activation or publish a foreground claim.
+        work.wait(async {
+            tokio::task::yield_now().await;
+            Ok::<_, DesktopError>(())
+        })
+        .await?;
+        let verdict = verify_focused_window_id(&frame, &id);
+        if matches!(verdict, Verdict::Confirmed { .. }) {
+            let observation_id = frame.observation_id;
+            work.last = Some(frame);
+            return Ok(Evidence {
+                observation_id,
+                verdict,
+                elapsed: receipt.started_at.elapsed(),
+            });
+        }
+        if activated {
+            work.wait(poll()).await?;
+        } else {
+            if !work.wait(work.desktop.focus_window_by_id(&id)).await? {
+                return Err(
+                    DesktopError::Unavailable("Window activation unavailable".into()).into(),
+                );
+            }
+            activated = true;
+        }
+    }
+}
+
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
     #[cfg(target_os = "windows")]
     if intent == "launch_app" {

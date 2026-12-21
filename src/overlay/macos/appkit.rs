@@ -11,12 +11,14 @@ use core_graphics::{
         CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback, CGPoint,
         CGRect, CGSize,
     },
-    event::{EventField, KeyCode},
+    event::EventField,
     sys::CGEventRef,
 };
 use std::{
-    ffi::{CStr, c_char, c_void},
+    cell::RefCell,
+    ffi::{c_char, c_void},
     ptr::{null, null_mut},
+    rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
 use viewport::{Pointer, Viewport, clamp_viewport};
@@ -45,6 +47,52 @@ unsafe extern "C" {
         implementation: *const c_void,
         types: *const c_char,
     ) -> ObjcBool;
+}
+
+// NSRange is two NSUIntegers. CGRect here is an argument, never a return
+// through msg!. Large getters below call their typed IMP on both architectures.
+type InputCallback =
+    unsafe extern "C" fn(*const c_void, Id, u32, *const u8, usize, TextRange, TextRange);
+unsafe extern "C" {
+    fn deskdive_input_install(window: Id, context: *const c_void, send: InputCallback);
+    fn deskdive_input_sync(
+        window: Id,
+        bytes: *const u8,
+        length: usize,
+        marked: TextRange,
+        selected: TextRange,
+    );
+    fn deskdive_input_anchor(window: Id, local: CGRect);
+    fn deskdive_input_focus(window: Id, editing: bool, discard: bool) -> bool;
+}
+
+fn sync_document(window: Id, editor: &Editor) {
+    let (text, marked, selected) = editor.document();
+    unsafe {
+        deskdive_input_sync(window, text.as_ptr(), text.len(), marked, selected);
+    }
+}
+
+unsafe extern "C" fn input_event(
+    context: *const c_void,
+    window: Id,
+    kind: u32,
+    bytes: *const u8,
+    len: usize,
+    selected: TextRange,
+    replacement: TextRange,
+) {
+    // Windows owns the context until it deactivates the view on the main thread.
+    let editor = unsafe { &*context.cast::<RefCell<Editor>>() };
+    let Ok(text) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }) else {
+        return;
+    };
+    let mut editor = editor.borrow_mut();
+    editor.input(kind, text, selected, replacement);
+    sync_document(window, &editor);
+    // A candidate clicked in the system window can arrive while nextEvent
+    // is waiting, without a key event for our panel.
+    post_wake();
 }
 
 #[repr(C)]
@@ -215,9 +263,10 @@ impl Application {
                 msg!(self.0, c"sendEvent:", (), Id => e);
             }
             if let Some(w) = windows {
+                w.events.append(&mut w.editor.borrow_mut().events);
                 w.sync_hover(crate::desktop::macos::current_pointer());
                 if w.visible && w.editing && msg!(w.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
-                    w.editing = false;
+                    w.blur(false);
                     w.events.push(UiInput::FocusLost);
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
@@ -291,7 +340,7 @@ fn command_class() -> Result<Id, OverlayError> {
     }
 }
 
-struct Panel(Id);
+struct Panel(Id, bool);
 
 impl Panel {
     fn new(canvas: bool, command: bool) -> Result<Self, OverlayError> {
@@ -335,14 +384,22 @@ impl Panel {
             msg!(p, c"setCollectionBehavior:", (), usize => 1 | (1 << 8)); // all Spaces, full-screen auxiliary
             msg!(p, c"setBecomesKeyOnlyIfNeeded:", (), ObjcBool => YES);
             msg!(p, c"setIgnoresMouseEvents:", (), ObjcBool => if canvas { YES } else { NO });
-            Ok(Self(p))
+            Ok(Self(p, command))
         }
     }
 
     fn place(&self, frame: CGRect, content: Id) {
         unsafe {
             msg!(self.0, c"setFrame:display:", (), CGRect => frame, ObjcBool => NO);
-            msg!(self.0, c"setContentView:", (), Id => content);
+            if self.1 {
+                // Replacing the input view on a scale or anchor change would
+                // resign first responder and end the current conversion.
+                let view = msg!(self.0, c"contentView", Id);
+                let images = msg!(class(c"NSArray"), c"arrayWithObject:", Id, Id => content);
+                msg!(view, c"setSubviews:", (), Id => images);
+            } else {
+                msg!(self.0, c"setContentView:", (), Id => content);
+            }
             msg!(self.0, c"display", ());
         }
     }
@@ -620,6 +677,7 @@ pub(super) struct Windows {
     face: FaceKind,
     visible: bool,
     editing: bool,
+    editor: Rc<RefCell<Editor>>,
     pub(super) excluded: bool,
     pub(super) events: Vec<UiInput>,
     signal: Arc<Signal>,
@@ -628,10 +686,16 @@ pub(super) struct Windows {
 
 impl Windows {
     pub(super) fn new(signal: Arc<Signal>) -> Result<Self, OverlayError> {
+        let pill = Surface::new(true)?;
+        let editor = Rc::new(RefCell::new(Editor::default()));
+        unsafe {
+            deskdive_input_install(pill.window.0, Rc::as_ptr(&editor).cast(), input_event);
+        }
         Ok(Self {
             canvas: Panel::new(true, false)?,
             tiles: vec![],
-            pill: Surface::new(true)?,
+            pill,
+            editor,
             panel: Surface::new(false)?,
             pointer: Pointer::default(),
             panel_drag: false,
@@ -739,6 +803,15 @@ impl Windows {
             f.pill_dirty,
             f.pill_input,
         )?;
+        if let (Some(b), Some(placement)) = (f.candidate, self.pill.placement) {
+            let (x, y, width, height) = candidate_rect(
+                (b.x, b.y, b.width, b.height),
+                placement.viewport.crop_offset,
+                placement.bounds.size.height,
+                placement.scale,
+            );
+            unsafe { deskdive_input_anchor(self.pill.window.0, rect(x, y, width, height)) };
+        }
         self.face = f.face;
         self.pointer.region = f.pill_input.map(|s| s.rect);
         if let Some((pixels, bounds)) = f.panel {
@@ -788,6 +861,9 @@ impl Windows {
             ids,
             ids_complete: valid_hud(ids, self.pill.ordered, self.panel.ordered),
             pill: self.pill.interactive_cg(self.pointer.region),
+            trusted_pill: self.face == FaceKind::Trusted
+                && self.pill.ordered
+                && !self.pill.ignoring,
             // The event tap watches one pass-through surface at a time.
             // While over a clear sheet corner it must wake the main loop
             // on re-entry, even with no visible Pill in tray-only mode.
@@ -823,21 +899,74 @@ impl Windows {
         }
         Ok(())
     }
-    pub(super) fn set_editing(&mut self, editing: bool) -> Result<(), OverlayError> {
-        if self.visible && editing != self.editing {
-            unsafe {
-                if editing {
-                    msg!(self.pill.window.0, c"makeKeyWindow", ());
-                    if msg!(self.pill.window.0, c"isKeyWindow", ObjcBool) == NO {
-                        return Err(OverlayError::Backend("NSPanel.makeKeyWindow".into()));
-                    }
-                } else {
-                    msg!(self.pill.window.0, c"resignKeyWindow", ());
-                }
+    fn blur(&mut self, temporary: bool) {
+        self.editing = false;
+        self.editor.borrow_mut().blur(temporary);
+        self.events.retain(|event| {
+            !matches!(
+                event,
+                UiInput::Text(_)
+                    | UiInput::Preedit(_)
+                    | UiInput::CommitText(_)
+                    | UiInput::CancelComposition
+                    | UiInput::Backspace
+                    | UiInput::Enter
+                    | UiInput::Escape
+            )
+        });
+        unsafe {
+            deskdive_input_focus(self.pill.window.0, false, !temporary);
+        }
+    }
+
+    pub(super) fn discard_suspended_input(&mut self) {
+        if !self.editing
+            && (self.editor.borrow().marked.is_some() || !self.editor.borrow().draft.is_empty())
+        {
+            self.blur(false);
+        }
+    }
+
+    pub(super) fn set_editing(
+        &mut self,
+        editing: bool,
+        draft: String,
+        marked: Option<ImeEdit>,
+    ) -> Result<(), OverlayError> {
+        let window = self.pill.window.0;
+        if !editing {
+            // finish_edit clears editor_draft first. Capture hiding does not.
+            self.blur(!draft.is_empty() || marked.is_some());
+            if self.visible {
+                unsafe { msg!(window, c"resignKeyWindow", ()) };
+            }
+            return Ok(());
+        }
+        if self.editor.borrow().marked.is_some() && self.editor.borrow().marked != marked {
+            self.blur(false);
+        }
+        self.editor.borrow_mut().focus(draft, marked);
+        sync_document(window, &self.editor.borrow());
+        unsafe {
+            msg!(window, c"makeKeyWindow", ());
+            if msg!(window, c"isKeyWindow", ObjcBool) == NO
+                || !deskdive_input_focus(window, true, false)
+            {
+                self.blur(false);
+                msg!(window, c"resignKeyWindow", ());
+                return Err(OverlayError::Backend("NSPanel.makeFirstResponder".into()));
             }
         }
-        self.editing = editing;
+        self.editing = true;
         Ok(())
+    }
+
+    pub(super) fn poll(&mut self) -> (Vec<UiInput>, usize) {
+        let batch = take_inputs(&mut self.events);
+        if !self.events.is_empty() {
+            self.signal.notify();
+        }
+        (batch, self.editor.borrow().caret)
     }
 
     fn handle(&mut self, event: Id) -> bool {
@@ -857,7 +986,7 @@ impl Windows {
             let kind = msg!(event, c"type", usize);
             let input = match kind {
                 1 | 2 | 4 | 5 | 6 | 8 | 9 | 22 => {
-                    let physical = if matches!(kind, 1 | 2 | 4 | 6) {
+                    let physical = if matches!(kind, 1 | 2 | 4 | 6 | 22) {
                         let cg = msg!(event, c"CGEvent", CGEventRef);
                         let source = (!cg.is_null()).then(|| {
                             (
@@ -883,7 +1012,7 @@ impl Windows {
                     let inside = surface.input.is_some_and(|s| s.contains(lx, ly));
                     if kind == 22 {
                         let delta = msg!(event, c"scrollingDeltaY", f64);
-                        if inside && delta != 0. {
+                        if physical && inside && delta != 0. {
                             let rows = -delta.signum() as i32;
                             if panel {
                                 self.events.push(UiInput::PanelScroll(rows));
@@ -940,28 +1069,11 @@ impl Windows {
                         _ => UiInput::Motion(gx, gy),
                     }
                 }
-                10 if self.editing => match msg!(event, c"keyCode", u16) {
-                    KeyCode::DELETE => UiInput::Backspace,
-                    KeyCode::ESCAPE => UiInput::Escape,
-                    KeyCode::RETURN | KeyCode::ANSI_KEYPAD_ENTER => UiInput::Enter,
-                    _ => {
-                        let chars = msg!(event, c"characters", Id);
-                        let text = msg!(chars, c"UTF8String", *const c_char);
-                        if text.is_null() {
-                            return true;
-                        }
-                        let text = CStr::from_ptr(text).to_string_lossy();
-                        if text.is_empty()
-                            || text
-                                .chars()
-                                .any(|c| c.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&c))
-                        {
-                            return true;
-                        }
-                        UiInput::Text(text.into_owned())
-                    }
-                },
-
+                10 if self.editing && !panel => {
+                    let view = msg!(target, c"contentView", Id);
+                    msg!(view, c"keyDown:", (), Id => event);
+                    return true;
+                }
                 _ => return false,
             };
             self.events.push(input);
@@ -971,6 +1083,7 @@ impl Windows {
 }
 impl Drop for Windows {
     fn drop(&mut self) {
+        self.blur(false);
         let _ = self.set_visible(false);
     }
 }

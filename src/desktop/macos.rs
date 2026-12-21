@@ -29,6 +29,7 @@ pub(crate) struct Hud {
     pub(crate) pill: Option<CGRect>,
     pub(crate) pill_surface: Option<CGRect>,
     pub(crate) pill_ignoring: bool,
+    pub(crate) trusted_pill: bool,
     pub(crate) panel: Option<CGRect>,
 }
 
@@ -175,8 +176,8 @@ fn check_access() -> Result<(), DesktopError> {
     require_permission(unsafe { CGPreflightPostEventAccess() }, "Accessibility")
 }
 
-use protected::ProtectedEntryReason;
-use protected::ProtectedEntryReason::UnknownFocus;
+use protected::ProtectedEntryReason::QueryFailed;
+use protected::{Foreground, ProtectedEntryReason};
 use std::ffi::{CStr, c_char, c_void};
 type CFRef = *const c_void;
 #[link(name = "Carbon", kind = "framework")]
@@ -188,12 +189,17 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> CFRef;
     fn AXUIElementGetTypeID() -> usize;
+    fn AXUIElementGetPid(element: CFRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(value: CFRef, kind: u32, out: *mut c_void) -> u8;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(value: CFRef);
+    fn CFEqual(a: CFRef, b: CFRef) -> u8;
+    fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> objc::Id;
     fn CFGetTypeID(value: CFRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFStringCreateWithCString(allocator: CFRef, bytes: *const c_char, encoding: u32) -> CFRef;
@@ -201,6 +207,12 @@ unsafe extern "C" {
 }
 
 struct OwnedCF(CFRef);
+impl PartialEq for OwnedCF {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+}
+
 impl Drop for OwnedCF {
     fn drop(&mut self) {
         unsafe { CFRelease(self.0) }
@@ -208,18 +220,47 @@ impl Drop for OwnedCF {
 }
 const UTF8: u32 = 0x08000100;
 impl OwnedCF {
+    fn element(self) -> Result<Self, ProtectedEntryReason> {
+        unsafe {
+            if CFGetTypeID(self.0) != AXUIElementGetTypeID()
+                || AXUIElementSetMessagingTimeout(self.0, 0.15) != 0
+            {
+                return Err(QueryFailed);
+            }
+        }
+        Ok(self)
+    }
+
+    fn pid(&self) -> Result<i32, ProtectedEntryReason> {
+        let mut pid = 0;
+        if unsafe { AXUIElementGetPid(self.0, &mut pid) } != 0 || pid <= 0 {
+            return Err(QueryFailed);
+        }
+        Ok(pid)
+    }
+
+    fn required_element(&self, name: &CStr) -> Result<Self, ProtectedEntryReason> {
+        self.attribute(name)?.ok_or(QueryFailed)?.element()
+    }
+
     fn attribute(&self, name: &CStr) -> Result<Option<Self>, ProtectedEntryReason> {
+        let (status, value) = self.copy_attribute(name)?;
+        protected::ax_attribute(status, value)
+    }
+
+    fn copy_attribute(&self, name: &CStr) -> Result<(i32, Option<Self>), ProtectedEntryReason> {
         unsafe {
             let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
             if key.is_null() {
-                return Err(UnknownFocus);
+                return Err(QueryFailed);
             }
             let key = OwnedCF(key);
             let mut value = std::ptr::null();
             let status = AXUIElementCopyAttributeValue(self.0, key.0, &mut value);
-            protected::ax_attribute(status, (!value.is_null()).then(|| Self(value)))
+            Ok((status, (!value.is_null()).then(|| Self(value))))
         }
     }
+
     fn string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason> {
         let Some(value) = self.attribute(name)? else {
             return Ok(None);
@@ -229,58 +270,159 @@ impl OwnedCF {
             if CFGetTypeID(value.0) != CFStringGetTypeID()
                 || CFStringGetCString(value.0, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0
             {
-                return Err(UnknownFocus);
+                return Err(QueryFailed);
             }
             let text = CStr::from_ptr(buf.as_ptr())
                 .to_str()
-                .map_err(|_| UnknownFocus)?;
+                .map_err(|_| QueryFailed)?;
             Ok(Some(text.to_owned()))
         }
     }
-}
-fn check_protected_entry() -> Result<(), DesktopError> {
-    const AX_TIMEOUT_SECS: f32 = 0.15;
-    let secure = unsafe { IsSecureEventInputEnabled() != 0 };
-    let trusted = unsafe { AXIsProcessTrusted() != 0 };
-    let focused = if !secure && trusted {
+
+    fn focused_control(
+        &self,
+        foreground: &Foreground<Self>,
+    ) -> Result<Option<Self>, ProtectedEntryReason> {
+        let Some(control) = self.attribute(c"AXFocusedUIElement")? else {
+            return Ok(None);
+        };
+        let control = control.element()?;
+        let role = control.string(c"AXRole")?;
+        let subrole = control.string(c"AXSubrole");
+        protected::check_roles(
+            role.as_deref(),
+            subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
+        )?;
+        if control.pid()? != foreground.pid
+            || control.required_element(c"AXWindow")? != foreground.window
+        {
+            return Err(QueryFailed);
+        }
+        Ok(Some(control))
+    }
+
+    fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        let (status, value) = self.copy_attribute(c"AXFocusedApplication")?;
+        let app = protected::ax_focused_application(status, value)?.element()?;
+        let pid = app.pid()?;
+        let window = app.required_element(c"AXFocusedWindow")?;
+        if window.pid()? != pid {
+            return Err(QueryFailed);
+        }
+        let (application, window_id) = window.quartz_identity(pid)?;
+        Ok((
+            app,
+            Foreground {
+                pid,
+                application,
+                window_id,
+                window,
+            },
+        ))
+    }
+
+    // Match the same frontmost layer-zero window as screen::active_window.
+    // AX and Quartz both report global points, including on mixed-DPI desktops.
+    fn quartz_identity(&self, pid: i32) -> Result<(String, u32), ProtectedEntryReason> {
+        use core_graphics::window;
+        use objc::{Pool, msg};
+        unsafe extern "C" {
+            fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
+            fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
+        }
+        let position = self.attribute(c"AXPosition")?.ok_or(QueryFailed)?;
+        let size = self.attribute(c"AXSize")?.ok_or(QueryFailed)?;
+        let mut frame = CGRect::default();
+        let _pool = Pool::new();
         unsafe {
-            let system = AXUIElementCreateSystemWide();
-            if system.is_null() {
-                None
-            } else {
-                AXUIElementSetMessagingTimeout(system, AX_TIMEOUT_SECS);
-                let element = OwnedCF(system)
-                    .attribute(c"AXFocusedUIElement")
-                    .ok()
-                    .flatten()
-                    .filter(|v| CFGetTypeID(v.0) == AXUIElementGetTypeID());
-                if let Some(el) = &element {
-                    AXUIElementSetMessagingTimeout(el.0, AX_TIMEOUT_SECS);
+            const AX_POINT: u32 = 1;
+            const AX_SIZE: u32 = 2;
+            if CFGetTypeID(position.0) != AXValueGetTypeID()
+                || CFGetTypeID(size.0) != AXValueGetTypeID()
+                || AXValueGetValue(position.0, AX_POINT, (&raw mut frame.origin).cast()) == 0
+                || AXValueGetValue(size.0, AX_SIZE, (&raw mut frame.size).cast()) == 0
+                || frame.is_empty()
+            {
+                return Err(QueryFailed);
+            }
+            let list = window::copy_window_info(
+                window::kCGWindowListOptionOnScreenOnly
+                    | window::kCGWindowListExcludeDesktopElements,
+                0,
+            )
+            .ok_or(QueryFailed)?;
+            for dict in &list {
+                let value = |key| CFDictionaryGetValue(*dict, key);
+                if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid
+                    || msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0
+                {
+                    continue;
                 }
-                element
+                let bounds = value(window::kCGWindowBounds.cast());
+                let mut rect = CGRect::default();
+                if bounds.is_null()
+                    || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
+                    || !CGRectEqualToRect(frame, rect)
+                {
+                    return Err(QueryFailed);
+                }
+                let id = msg!(
+                    value(window::kCGWindowNumber.cast()),
+                    c"unsignedIntValue",
+                    u32
+                );
+                let name = msg!(
+                    value(window::kCGWindowOwnerName.cast()),
+                    c"UTF8String",
+                    *const c_char
+                );
+                if name.is_null() {
+                    return Err(QueryFailed);
+                }
+                return Ok((
+                    CStr::from_ptr(name)
+                        .to_str()
+                        .map_err(|_| QueryFailed)?
+                        .to_owned(),
+                    id,
+                ));
             }
         }
-    } else {
-        None
-    };
-    // Missing focus or role always blocks entry. Only AXSubrole is optional.
-    let read = |key: &CStr| focused.as_ref().ok_or(UnknownFocus)?.string(key);
-    let role = read(c"AXRole").ok().flatten();
-    let subrole = read(c"AXSubrole");
-    protected::evaluate_protected_entry(
-        secure,
-        trusted,
-        role.as_deref(),
-        subrole
-            .as_ref()
-            .map(|s| s.as_deref())
-            .map_err(|_| UnknownFocus),
-    )
-    .map_err(|reason| DesktopError::Unavailable(format!("Text entry blocked ({reason:?})")))
+        Err(QueryFailed)
+    }
 }
 
-fn source() -> Result<CGEventSource, DesktopError> {
-    check_access()?;
+fn entry_evidence() -> TextEntryEvidence {
+    fn probe() -> Result<TextEntryEvidence, ProtectedEntryReason> {
+        let trust = || unsafe {
+            protected::check_trust(IsSecureEventInputEnabled() != 0, AXIsProcessTrusted() != 0)
+        };
+        trust()?;
+        let system = unsafe { AXUIElementCreateSystemWide() };
+        if system.is_null() {
+            return Err(QueryFailed);
+        }
+        let system = OwnedCF(system).element()?;
+        let (app, before) = system.foreground()?;
+        let system_focus = system.focused_control(&before);
+        let app_focus = app.focused_control(&before);
+        let (_, after) = system.foreground()?;
+        trust()?;
+        Ok(protected::merge_focus(
+            before,
+            system_focus,
+            app_focus,
+            after,
+        ))
+    }
+    probe().unwrap_or_else(ProtectedEntryReason::evidence)
+}
+
+fn source(preflight: bool) -> Result<CGEventSource, DesktopError> {
+    // Always attempt the matching up event, even if access changed after down.
+    if preflight {
+        check_access()?;
+    }
     CGEventSource::new(Source::Private).map_err(event_error)
 }
 
@@ -349,7 +491,7 @@ fn keycode(key: &str) -> Result<u16, DesktopError> {
         return Ok(code as u16);
     }
     Ok(match name.as_str() {
-        "cmd" | "command" | "meta" | "super" | "win" => K::COMMAND,
+        key if protected::is_command(key) => K::COMMAND,
         "shift" => K::SHIFT,
         "option" | "alt" => K::OPTION,
         "ctrl" | "control" => K::CONTROL,
@@ -441,6 +583,7 @@ impl Driver for MacDesktop {
             .find(|s| s.pixels.contains(x, y))
             .ok_or_else(|| DesktopError::InvalidInput(format!("display gap ({x}, {y})")))?
             .to_point(x, y);
+        let device = source(true)?;
         let state = self.input.lock().unwrap();
         let (button, kind) = match state.held.last() {
             Some(&button) => {
@@ -449,7 +592,7 @@ impl Driver for MacDesktop {
             }
             None => (Button::Left, Event::MouseMoved),
         };
-        let event = CGEvent::new_mouse_event(source()?, kind, p, button).map_err(event_error)?;
+        let event = CGEvent::new_mouse_event(device, kind, p, button).map_err(event_error)?;
         post(&event);
         Ok(())
     }
@@ -459,11 +602,12 @@ impl Driver for MacDesktop {
     }
 
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
-        let mut state = self.input.lock().unwrap();
         let (b, down, up, _) = button_events(button);
         let p = cursor()?;
-        let event = CGEvent::new_mouse_event(source()?, if pressed { down } else { up }, p, b)
-            .map_err(event_error)?;
+        let event =
+            CGEvent::new_mouse_event(source(pressed)?, if pressed { down } else { up }, p, b)
+                .map_err(event_error)?;
+        let mut state = self.input.lock().unwrap();
         event.set_integer_value_field(Field::MOUSE_EVENT_CLICK_STATE, state.clicks.max(1).into());
         post(&event);
         state.held.retain(|&held| held != button);
@@ -501,24 +645,26 @@ impl Driver for MacDesktop {
         vec!["Meta".into(), "v".into()]
     }
 
-    fn before_key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        if pressed {
-            let cmd_held = self
-                .input
-                .lock()
-                .unwrap()
-                .flags
-                .contains(Flags::CGEventFlagCommand);
-            if protected::is_protected_key_down(key, cmd_held) {
-                check_protected_entry()?;
-            }
-        }
-        Ok(())
+    async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+        tokio::task::spawn_blocking(entry_evidence)
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))
+    }
+
+    async fn before_key_down(
+        &self,
+        key: &str,
+        held: &[String],
+        token: &CancellationToken,
+        interrupted: &CancellationToken,
+    ) -> Result<(), DesktopError> {
+        protected::before_key_down(key, held, token, interrupted, entry_evidence).await
     }
 
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
         let code = keycode(key)?;
-        let event = CGEvent::new_keyboard_event(source()?, code, pressed).map_err(event_error)?;
+        let event =
+            CGEvent::new_keyboard_event(source(pressed)?, code, pressed).map_err(event_error)?;
         let mut state = self.input.lock().unwrap();
         let flag = modifier(code);
         if !flag.is_empty() {
@@ -531,19 +677,25 @@ impl Driver for MacDesktop {
     }
 
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        driver::type_chars(text, |ch| {
-            check_protected_entry()?;
-            let source = source()?;
-            let down = CGEvent::new_keyboard_event(source.clone(), 0, true).map_err(event_error)?;
-            let up = CGEvent::new_keyboard_event(source, 0, false).map_err(event_error)?;
-            let mut buf = [0; 2];
-            let text = ch.encode_utf16(&mut buf);
-            for event in [down, up] {
-                event.set_string_from_utf16_unchecked(text);
-                post(&event);
-            }
-            Ok(())
-        })
+        protected::type_text(
+            text,
+            || Driver::text_entry_evidence(self),
+            |ch| {
+                // Only the probe may outlive cancellation. Post both edges together
+                // on the applying task after it regains control.
+                let source = source(true)?;
+                let down =
+                    CGEvent::new_keyboard_event(source.clone(), 0, true).map_err(event_error)?;
+                let up = CGEvent::new_keyboard_event(source, 0, false).map_err(event_error)?;
+                let mut buf = [0; 2];
+                let text = ch.encode_utf16(&mut buf);
+                for event in [down, up] {
+                    event.set_string_from_utf16_unchecked(text);
+                    post(&event);
+                }
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -584,6 +736,7 @@ mod tests {
             pill: Some(CGRect::default()),
             pill_surface: Some(CGRect::default()),
             pill_ignoring: false,
+            trusted_pill: false,
         }));
         assert_eq!(state.snapshot(), None);
         let hud = Hud {
@@ -593,6 +746,7 @@ mod tests {
             pill: Some(CGRect::default()),
             pill_surface: Some(CGRect::default()),
             pill_ignoring: false,
+            trusted_pill: false,
         };
         state.publish(Some(hud));
         let shown = state.snapshot().unwrap();
@@ -604,6 +758,7 @@ mod tests {
             pill: None,
             pill_surface: None,
             pill_ignoring: false,
+            trusted_pill: false,
         }));
         assert!(state.post_capture_covered(shown));
         assert!(state.window_retired(shown.1, 2));
@@ -616,6 +771,7 @@ mod tests {
             pill: Some(CGRect::default()),
             pill_surface: Some(CGRect::default()),
             pill_ignoring: false,
+            trusted_pill: false,
         }));
         assert!(!state.post_capture_covered(shown));
         state.publish(None);
@@ -642,6 +798,7 @@ mod tests {
             pill: None,
             pill_surface: Some(CGRect::default()),
             pill_ignoring: false,
+            trusted_pill: false,
             panel: None,
         }));
         assert!(state.snapshot().is_some());
@@ -656,6 +813,7 @@ mod tests {
             pill: None,
             pill_surface: None,
             pill_ignoring: false,
+            trusted_pill: false,
             panel: None,
         };
         state.publish(Some(hud));

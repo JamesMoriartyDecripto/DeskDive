@@ -17,7 +17,9 @@ pub(in crate::models) enum Block {
 
 /// Map `thinking = true` and `reasoning_effort` onto Anthropic's manual
 /// extended-thinking budget. `None` keeps the request unchanged.
-pub(super) fn thinking_budget(profile: &ProfileConfig) -> Result<Option<u32>, ModelError> {
+pub(in crate::models) fn thinking_budget(
+    profile: &ProfileConfig,
+) -> Result<Option<u32>, ModelError> {
     if profile.thinking != Some(true) {
         return Ok(None);
     }

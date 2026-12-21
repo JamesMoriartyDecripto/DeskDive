@@ -124,7 +124,11 @@ impl Windows {
             .chain(&mut self.panel)
         {
             if self.visible {
-                mapped &= plane.prepare(&self.shell, self.usable.as_ref().map(|(_, r)| *r));
+                mapped &= plane.prepare(
+                    &self.shell,
+                    self.usable.as_ref().map(|(_, r)| *r),
+                    &mut self.display.state.pointer,
+                );
             } else {
                 plane.hide();
             }
@@ -373,12 +377,29 @@ impl Surfaces for Windows {
             .queue
             .dispatch_pending(&mut self.display.state)
             .map_err(backend)?;
-        let pending = std::mem::take(&mut self.display.state.pointer.pending);
+        // Translate against the surfaces visible at dispatch. A replacement
+        // invalidates their hits, but an already pressed Stop must still stop.
+        let mut inputs = Vec::new();
+        for (id, pos, action) in std::mem::take(&mut self.display.state.pointer.pending) {
+            if let Some(input) = self
+                .face
+                .iter()
+                .chain(&self.panel)
+                .find_map(|plane| plane.input(&id, pos, action))
+            {
+                // wl_pointer loses the implicit grab on leave or seat removal.
+                if matches!(action, pointer::Action::Leave) {
+                    inputs.push(UiInput::CancelDrag);
+                }
+                inputs.push(input);
+            }
+        }
         if self.display.state.outputs_changed {
             let screens = self.display.screens(self.xdg.as_ref())?;
             if self.screens != screens {
                 self.change_outputs(screens);
-                return Ok(vec![UiInput::Redraw]);
+                inputs.insert(0, UiInput::Redraw);
+                return Ok(inputs);
             }
         }
         if self.display.state.closed {
@@ -386,22 +407,11 @@ impl Surfaces for Windows {
                 "Wayland compositor closed HUD".into(),
             ));
         }
-        // Resolve input using the viewport that was visible at dispatch,
-        // before committing any staged resize on a frame callback.
-        let mut inputs: Vec<_> = pending
-            .into_iter()
-            .filter_map(|(id, pos, action)| {
-                self.face
-                    .iter()
-                    .chain(&self.panel)
-                    .find_map(|plane| plane.input(&id, pos, action))
-            })
-            .collect();
         if self.visible {
             self.present()?;
         }
         if std::mem::take(&mut self.relayout) {
-            inputs.push(UiInput::Redraw);
+            inputs.insert(0, UiInput::Redraw);
         }
         Ok(inputs)
     }

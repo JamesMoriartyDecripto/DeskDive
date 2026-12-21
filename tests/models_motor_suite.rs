@@ -3,7 +3,7 @@ mod fixture;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
-    desktop::{MouseButton, NormPoint, Observation, PointerState, Rect},
+    desktop::{MonitorInfo, MouseButton, NormPoint, Observation, PointerState, Rect, WindowInfo},
     models::{ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Target, motor},
 };
 use fixture::{ctx, observation, profile, ws};
@@ -30,6 +30,26 @@ fn locate(query: &str) -> MotorGoal {
     MotorGoal::Locate {
         query: Target::Query(query.into()),
     }
+}
+
+fn window(bounds: Option<Rect>) -> WindowInfo {
+    WindowInfo {
+        id: "editor".into(),
+        title: "Editor".into(),
+        app: None,
+        editable: None,
+        bounds,
+    }
+}
+
+fn grounding_image(request: &fixture::Request) -> image::RgbaImage {
+    let data = request.body["messages"][0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap();
+    let png = STANDARD
+        .decode(data.strip_prefix("data:image/png;base64,").unwrap())
+        .unwrap();
+    image::load_from_memory(&png).unwrap().into_rgba8()
 }
 
 #[tokio::test]
@@ -177,13 +197,82 @@ async fn openai_grounder_maps_pixels_and_normalized_boxes_back_to_the_display() 
         assert_eq!(request.body["model"], "Holo-3.1");
         let content = &request.body["messages"][0]["content"];
         assert!(content[0]["text"].as_str().unwrap().contains("Downloads"));
-        let data = content[1]["image_url"]["url"].as_str().unwrap();
-        let png = STANDARD
-            .decode(data.strip_prefix("data:image/png;base64,").unwrap())
-            .unwrap();
-        let image = image::load_from_memory(&png).unwrap().into_rgba8();
-        assert_eq!(image, *observation(23).frame);
+        assert_eq!(grounding_image(&request), *observation(23).frame);
     }
+}
+
+#[tokio::test]
+async fn grounding_clips_the_active_window_to_the_signed_observation() {
+    let (url, requests) = fixture::http(vec![json!({
+        "space":"pixel", "point":[75,25], "bounds":[0,0,75,25]
+    })])
+    .await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let mut obs = observation(27);
+    obs.bounds.y = -100;
+    obs.active_window = Some(window(Some(Rect {
+        x: -150,
+        y: -150,
+        width: 201,
+        height: 101,
+    })));
+    Arc::make_mut(&mut obs.frame).put_pixel(25, 0, image::Rgba([1, 2, 3, 255]));
+    let mut events = motor.run(ctx(), locate("Save"), stream::iter([obs]).boxed());
+    let target = events.try_next().await.unwrap();
+    let image = grounding_image(&requests.await.unwrap()[0]);
+    assert_eq!(image.dimensions(), (76, 26));
+    assert_eq!(image.get_pixel(0, 0).0, [1, 2, 3, 255]);
+    assert_eq!(
+        target,
+        Some(MotorEvent::Target {
+            observation_id: 27,
+            point: NormPoint { x: 1., y: 0.5 },
+            bounds: Some(Rect {
+                x: -150,
+                y: -100,
+                width: 151,
+                height: 51,
+            }),
+        })
+    );
+}
+
+#[tokio::test]
+async fn grounding_inverts_pixel_centers_through_the_resized_window_crop() {
+    let (url, requests) = fixture::http(vec![json!({
+        "space":"pixel", "point":[1,1], "bounds":[1,1,9,5]
+    })])
+    .await;
+    let mut config = profile("openai-grounding", Some(url));
+    config.vision_max_edge = Some(10);
+    let motor = motor::build(&config, None).unwrap();
+    let mut obs = observation(30);
+    obs.active_window = Some(window(Some(Rect {
+        x: -150,
+        y: 70,
+        width: 101,
+        height: 61,
+    })));
+    let mut events = motor.run(ctx(), locate("Save"), stream::iter([obs]).boxed());
+    let target = events.try_next().await.unwrap();
+    assert_eq!(
+        grounding_image(&requests.await.unwrap()[0]).dimensions(),
+        (10, 6)
+    );
+    // (1, 1) in the PNG maps to (6, 6) in the 51 x 31 crop, then (-138, 82).
+    assert_eq!(
+        target,
+        Some(MotorEvent::Target {
+            observation_id: 30,
+            point: NormPoint { x: 0.31, y: 0.32 },
+            bounds: Some(Rect {
+                x: -138,
+                y: 82,
+                width: 89,
+                height: 49
+            }),
+        })
+    );
 }
 
 #[tokio::test]
@@ -194,7 +283,12 @@ async fn grounding_limits_the_image_to_an_explicit_roi_and_maps_back_to_source_p
     .await;
     let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
     let goal = locate(r#"{"query":"volume","roi":{"x":-150,"y":70,"width":101,"height":61}}"#);
-    let mut events = motor.run(ctx(), goal, stream::iter([observation(28)]).boxed());
+    let mut obs = observation(28);
+    obs.active_window = Some(window(Some(Rect {
+        width: 20,
+        ..obs.bounds
+    })));
+    let mut events = motor.run(ctx(), goal, stream::iter([obs]).boxed());
     assert_eq!(
         events.try_next().await.unwrap(),
         Some(MotorEvent::Target {
@@ -203,19 +297,43 @@ async fn grounding_limits_the_image_to_an_explicit_roi_and_maps_back_to_source_p
             bounds: None,
         })
     );
-    let requests = requests.await.unwrap();
-    let content = &requests[0].body["messages"][0]["content"];
-    let data = content[1]["image_url"]["url"].as_str().unwrap();
-    let png = STANDARD
-        .decode(data.strip_prefix("data:image/png;base64,").unwrap())
-        .unwrap();
     assert_eq!(
-        image::load_from_memory(&png)
-            .unwrap()
-            .into_rgba8()
-            .dimensions(),
+        grounding_image(&requests.await.unwrap()[0]).dimensions(),
         (51, 31)
     );
+}
+
+#[tokio::test]
+async fn grounding_skips_empty_intersections_and_rejects_invalid_scopes() {
+    let motor = motor::build(
+        &profile("openai-grounding", Some("http://127.0.0.1:1".into())),
+        None,
+    )
+    .unwrap();
+    let mut obs = observation(29);
+    for bounds in [
+        Rect { x: 1, ..obs.bounds },
+        Rect {
+            width: 0,
+            ..obs.bounds
+        },
+    ] {
+        obs.active_window = Some(window(Some(bounds)));
+        let mut events = motor.run(ctx(), locate("Save"), stream::iter([obs.clone()]).boxed());
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(MotorEvent::Finished {
+                status: MotorStatus::TargetNotFound
+            })
+        );
+        assert!(events.next().await.is_none());
+    }
+    let goal = locate(r#"{"query":"Save","roi":{"x":-201,"y":50,"width":20,"height":20}}"#);
+    let mut events = motor.run(ctx(), goal, stream::iter([obs]).boxed());
+    assert!(matches!(
+        events.next().await,
+        Some(Err(ModelError::Config(_)))
+    ));
 }
 
 #[tokio::test]
@@ -249,18 +367,8 @@ async fn oversized_frame_is_reduced_and_missing_or_invalid_targets_do_not_move()
         ));
         assert!(events.next().await.is_none());
     }
-    let requests = requests.await.unwrap();
-    let data = requests[0].body["messages"][0]["content"][1]["image_url"]["url"]
-        .as_str()
-        .unwrap();
-    let png = STANDARD
-        .decode(data.strip_prefix("data:image/png;base64,").unwrap())
-        .unwrap();
     assert_eq!(
-        image::load_from_memory(&png)
-            .unwrap()
-            .into_rgba8()
-            .dimensions(),
+        grounding_image(&requests.await.unwrap()[0]).dimensions(),
         (1280, 64)
     );
 }
@@ -398,6 +506,80 @@ async fn dexter_v106_round_trip_preserves_the_observation_and_capture_relative_o
             status: MotorStatus::Completed
         }
     );
+}
+
+#[tokio::test]
+async fn dexter_finishes_only_after_the_requested_releases() {
+    let click = |button, count| MotorGoal::Click {
+        query: Target::Query("Save".into()),
+        button,
+        count,
+    };
+    let drag = MotorGoal::Drag {
+        from: Target::Query("File".into()),
+        to: Target::Query("Folder".into()),
+    };
+    let single = click(MouseButton::Left, 1);
+    let double = click(MouseButton::Left, 2);
+    for (goal, left, status, complete) in [
+        (single.clone(), [0, 1, 1, 0], None, true),
+        (single.clone(), [0, 1, 1, 1], None, false),
+        (single, [0, 1, 1, 1], Some("complete"), false),
+        (double.clone(), [1, 0, 1, 0], None, true),
+        (double.clone(), [1, 0, 1, 1], Some("complete"), false),
+        (double, [1, 0, 0, 0], Some("none"), false),
+        (click(MouseButton::Right, 1), [0, 1, 1, 0], None, false),
+        (drag.clone(), [0, 1, 1, 0], None, true),
+        (drag, [0, 1, 1, 1], Some("complete"), false),
+    ] {
+        let (tcp, url) = ws::listener().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, sid) = ws::begin(tcp).await;
+            let obs = ws::ack(&mut socket, &sid).await;
+            let mut action = ws::actions(&obs, "none");
+            action["step_status"] = json!(status);
+            action["rows"] = json!([
+                [0.2, 0.5, left[0], 0, 0],
+                [0.2, 0.5, left[1], 0, 0],
+                [0.4, 0.5, left[2], 0, 0],
+                [0.6, 0.5, left[3], 0, 0]
+            ]);
+            ws::send(&mut socket, action).await;
+            ws::end(&mut socket, &sid).await;
+        });
+        let motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+        let frames = stream::iter([observation(7)]);
+        // A complete pair must finish even when further observations could arrive.
+        let frames = if complete {
+            frames.chain(stream::pending()).boxed()
+        } else {
+            frames.boxed()
+        };
+        let mut events = motor.run(ctx(), goal, frames);
+        assert!(matches!(
+            events.try_next().await.unwrap(),
+            Some(MotorEvent::Samples {
+                observation_id: 7,
+                ..
+            })
+        ));
+        let end = events.try_next().await;
+        server.await.unwrap();
+        if complete {
+            assert_eq!(
+                end.unwrap(),
+                Some(MotorEvent::Finished {
+                    status: MotorStatus::Completed
+                })
+            );
+        } else {
+            assert!(
+                matches!(end, Err(ModelError::Protocol(_))),
+                "{left:?} {status:?}: {end:?}"
+            );
+        }
+        assert!(events.next().await.is_none());
+    }
 }
 
 async fn open_dexter_session(tcp: &TcpListener, (w, h): (u32, u32), sid: &str) -> ws::Socket {
@@ -1134,6 +1316,107 @@ async fn locate_reuses_same_frame_and_rebinds_cached_roi_until_pixels_change() {
 }
 
 #[tokio::test]
+async fn grounding_cache_distinguishes_focus_topology_and_capture_geometry() {
+    let replies = (0..6)
+        .map(|x| json!({"space":"pixel","point":[x,0]}))
+        .collect();
+    let (url, requests) = fixture::http(replies).await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let mut obs = observation(1);
+    let mut roi = Rect {
+        x: -180,
+        y: 70,
+        width: 41,
+        height: 41,
+    };
+    obs.active_window = Some(window(Some(roi)));
+    obs.monitors.push(MonitorInfo {
+        id: "left".into(),
+        bounds: obs.bounds,
+        scale_factor: 1.,
+        primary: true,
+        work_area: None,
+    });
+    // Every crop is the same uniform 21 x 21 raster. Each fresh reply moves one pixel.
+    let check = async |obs: &Observation, expected_x| {
+        let mut events = motor.run(ctx(), locate("Save"), stream::iter([obs.clone()]).boxed());
+        let Some(MotorEvent::Target { point, .. }) = events.try_next().await.unwrap() else {
+            panic!("expected a resolved target");
+        };
+        assert_eq!(point.to_pixel(obs.bounds).unwrap(), (expected_x, 70));
+    };
+    check(&obs, -180).await;
+    obs.active_window.as_mut().unwrap().id = "other".into();
+    check(&obs, -178).await;
+    obs.monitors[0].scale_factor = 1.5;
+    check(&obs, -176).await;
+    obs.bounds.x -= 2;
+    check(&obs, -174).await;
+    obs.frame = Arc::new(image::RgbaImage::from_pixel(
+        102,
+        51,
+        *obs.frame.get_pixel(0, 0),
+    ));
+    check(&obs, -172).await;
+    roi.x += 10;
+    obs.active_window.as_mut().unwrap().bounds = Some(roi);
+    check(&obs, -160).await;
+    assert_eq!(requests.await.unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn grounding_retries_empty_candidates_and_rebinds_a_single_match() {
+    let (url, requests) = fixture::http(vec![
+        json!({"candidates":[]}),
+        json!({"found":false, "candidates":[{"label":"Save","point":[0,0]}]}),
+        json!({"candidates":[{"label":"Save","point":[0,0]}, {"label":"Save","point":[1,1]}]}),
+        json!({"coordinate_space":"norm1000","candidates":[
+            {"label":"Save","point":[500,800],"bounds":[400,700,600,900]}
+        ]}),
+    ])
+    .await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let run = |id| {
+        let mut obs = observation(id);
+        obs.active_window = Some(window(None));
+        motor.run(ctx(), locate("Save"), stream::iter([obs]).boxed())
+    };
+    for id in [1, 2] {
+        assert_eq!(
+            run(id).try_next().await.unwrap(),
+            Some(MotorEvent::Finished {
+                status: MotorStatus::TargetNotFound
+            })
+        );
+    }
+    assert!(matches!(
+        run(3).try_next().await.unwrap(),
+        Some(MotorEvent::Candidates {
+            observation_id: 3,
+            ..
+        })
+    ));
+    for id in [4, 5] {
+        assert_eq!(
+            run(id).try_next().await.unwrap(),
+            Some(MotorEvent::Target {
+                observation_id: id,
+                point: NormPoint { x: 0.5, y: 0.8 },
+                bounds: Some(Rect {
+                    x: -120,
+                    y: 120,
+                    width: 41,
+                    height: 21
+                }),
+            })
+        );
+    }
+    let requests = requests.await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(grounding_image(&requests[3]), *observation(4).frame);
+}
+
+#[tokio::test]
 async fn grounding_publishes_ambiguous_points_in_source_order_without_guessing() {
     let (url, requests) = fixture::http(vec![json!({"space":"norm1000","candidates":[
         {"label":"Save left","point":[0,0]},
@@ -1171,6 +1454,50 @@ async fn grounding_publishes_ambiguous_points_in_source_order_without_guessing()
         requests[0].body["chat_template_kwargs"]["enable_thinking"],
         false
     );
+}
+
+#[tokio::test]
+async fn identical_crops_keep_swapped_candidates_uncached_in_provider_order() {
+    use deskdive::models::GroundingCandidate;
+
+    let left = json!({"label":"Save","point":[0,0],"bounds":[0,0,200,200]});
+    let right = json!({"label":"Save","point":[1000,1000],"bounds":[800,800,1000,1000]});
+    let (url, requests) = fixture::http(vec![
+        json!({"space":"norm1000","candidates":[left,right]}),
+        json!({"space":"norm1000","candidates":[right,left]}),
+    ])
+    .await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let candidate = |p, x, y| GroundingCandidate {
+        label: "Save".into(),
+        point: NormPoint { x: p, y: p },
+        bounds: Some(Rect {
+            x,
+            y,
+            width: 21,
+            height: 11,
+        }),
+    };
+    let mut expected = vec![candidate(0.25, -150, 75), candidate(0.75, -70, 115)];
+    for id in [45, 46] {
+        let mut obs = observation(id);
+        obs.active_window = Some(window(Some(Rect {
+            x: -150,
+            y: 75,
+            width: 101,
+            height: 51,
+        })));
+        let mut events = motor.run(ctx(), locate("Save"), stream::iter([obs]).boxed());
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(MotorEvent::Candidates {
+                observation_id: id,
+                candidates: expected.clone()
+            })
+        );
+        expected.reverse();
+    }
+    assert_eq!(requests.await.unwrap().len(), 2);
 }
 
 #[tokio::test]

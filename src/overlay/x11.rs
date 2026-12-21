@@ -26,8 +26,8 @@ use x11rb::{
         xproto::{
             AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
             ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-            GetInputFocusReply, InputFocus, KeyButMask, NotifyMode, PixmapWrapper, PropMode,
-            Rectangle, StackMode, Visualid, Window, WindowClass,
+            GetInputFocusReply, InputFocus, KeyButMask, NotifyDetail, NotifyMode, PixmapWrapper,
+            PropMode, Rectangle, StackMode, Visualid, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -40,7 +40,7 @@ use super::{
 };
 use crate::desktop::{
     InputSource,
-    x11::{HideHook, HudRegistration, PILL_ATOM, XInputSources, keyboard},
+    x11::{CANVAS_ATOM, HideHook, HudRegistration, PANEL_ATOM, PILL_ATOM, XInputSources, keyboard},
 };
 
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -62,6 +62,7 @@ pub(super) struct Windows {
     input_mask: InputMask,
     panel_mask: InputMask,
     face: FaceKind,
+    review_viewport: Option<Rect>,
     reset: bool,
     work: WorkArea,
     monitors: std::cell::RefCell<Vec<crate::desktop::MonitorInfo>>,
@@ -453,7 +454,7 @@ impl Windows {
                 .check()?;
             Ok(id)
         };
-        let canvas = make(b"_DESKDIVE_CANVAS", EventMask::NO_EVENT)?;
+        let canvas = make(CANVAS_ATOM, EventMask::NO_EVENT)?;
         conn.shape_rectangles(
             SO::SET,
             SK::INPUT,
@@ -472,7 +473,7 @@ impl Windows {
                 | EventMask::LEAVE_WINDOW
                 | EventMask::POINTER_MOTION,
         )?;
-        let panel = make(b"_DESKDIVE_PANEL", EventMask::LEAVE_WINDOW)?;
+        let panel = make(PANEL_ATOM, EventMask::LEAVE_WINDOW)?;
         conn.change_property32(
             PropMode::REPLACE,
             panel,
@@ -560,6 +561,7 @@ impl Windows {
             input_mask: InputMask::Bounding,
             panel_mask: InputMask::Exact(None),
             face: FaceKind::Pill,
+            review_viewport: None,
             reset: false,
             work,
             monitors: Default::default(),
@@ -826,18 +828,27 @@ impl Windows {
                 }
                 Event::XinputButtonPress(e)
                     if e.response_type & 0x80 == 0
+                        && !pre_marker
+                        && self.visible
                         && self.sources.physical_pointer(e.sourceid)
                         && matches!(e.detail, 4 | 5) =>
                 {
                     let delta = if e.detail == 4 { -1 } else { 1 };
-                    if e.event == self.panel.window {
+                    if e.event == self.panel.window && self.panel_mapped {
                         inputs.push(UiInput::PanelScroll(delta));
-                    } else if e.event == self.pill.window && self.face == FaceKind::Trusted {
+                    } else if e.event == self.pill.window
+                        && self.face == FaceKind::Trusted
+                        && self
+                            .review_viewport
+                            .is_none_or(|r| r.contains(e.event_x >> 16, e.event_y >> 16))
+                    {
                         inputs.push(UiInput::CardScroll(delta));
                     }
                 }
                 Event::XinputButtonPress(e)
                     if e.response_type & 0x80 == 0
+                        && !pre_marker
+                        && self.panel_mapped
                         && e.event == self.panel.window
                         && e.detail == 1
                         && self.sources.physical_pointer(e.sourceid) =>
@@ -846,6 +857,7 @@ impl Windows {
                 }
                 Event::XinputButtonPress(e)
                     if e.response_type & 0x80 == 0
+                        && !pre_marker
                         && e.event == self.pill.window
                         && e.detail == 3
                         && self.sources.physical_pointer(e.sourceid) =>
@@ -895,7 +907,10 @@ impl Windows {
                 Event::FocusOut(e)
                     if e.event == self.pill.window
                         && e.mode == NotifyMode::NORMAL
-                        && self.target.is_some()
+                        && (self.target.is_some()
+                            || (self.visible
+                                && !pre_marker
+                                && e.detail != NotifyDetail::POINTER))
                         && self.conn.get_input_focus()?.reply()?.focus != self.pill.window =>
                 {
                     self.target = None;
@@ -1204,6 +1219,10 @@ impl Surfaces for Windows {
 
     fn presentation_time(&mut self) -> Result<Option<u32>, OverlayError> {
         self.timestamp().map(Some).map_err(backend)
+    }
+
+    fn review_scroll_hit(&mut self, hit: Option<(u64, Rect)>) {
+        self.review_viewport = hit.map(|(_, rect)| rect);
     }
 
     fn capture_strategy(&self) -> Result<CaptureStrategy, OverlayError> {
@@ -1875,7 +1894,7 @@ mod tests {
             panel_input: None,
         })?;
         assert!(input()?.is_empty());
-        hud.draw_update(DrawUpdate {
+        let face = |face| DrawUpdate {
             canvas: None,
             pill: &pill,
             panel: None,
@@ -1886,7 +1905,7 @@ mod tests {
             pill_dirty: false,
             pill_damage: None,
             dock_id: "",
-            face: super::FaceKind::Pill,
+            face,
             pill_input: Some(super::InputShape {
                 rect: Rect {
                     x: 2,
@@ -1897,7 +1916,8 @@ mod tests {
                 radius_px: 0,
             }),
             panel_input: None,
-        })?;
+        };
+        hud.draw_update(face(FaceKind::Pill))?;
         hud.set_visible(false)?;
         hud.set_visible(true)?;
         assert!(matches!(
@@ -1966,6 +1986,39 @@ mod tests {
         assert!(drag.iter().any(|i| matches!(i, UiInput::Release(125, 13))));
         assert!(drag.iter().any(|i| matches!(i, UiInput::Leave)));
 
+        hud.draw_update(face(FaceKind::Trusted))?;
+        let wheel = |x| -> XResult<()> {
+            conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, x, 14, 0)?
+                .check()?;
+            for kind in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+                conn.xtest_fake_input(kind, 5, 0, root, 0, 0, 0)?.check()?;
+            }
+            Ok(())
+        };
+        wheel(84)?; // Before the new card's presentation marker.
+        hud.presentation_time()?;
+        hud.review_scroll_hit(Some((
+            31,
+            Rect {
+                x: 4,
+                y: 4,
+                width: 2,
+                height: 2,
+            },
+        )));
+        wheel(84)?;
+        wheel(86)?; // Still inside the face, just outside the detail viewport.
+        let rows: Vec<_> = hud
+            .poll()?
+            .into_iter()
+            .filter_map(|event| match event {
+                UiInput::CardScroll(rows) => Some(rows),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, [1]);
+        hud.review_scroll_hit(None);
+
         let panel_bounds = Rect {
             x: 130,
             ..pill_bounds
@@ -1998,7 +2051,7 @@ mod tests {
                 radius_px: 8,
             }),
         })?;
-        for name in [PILL_ATOM, b"_DESKDIVE_PANEL"] {
+        for name in [PILL_ATOM, PANEL_ATOM] {
             let atom = conn.intern_atom(true, name)?.reply()?.atom;
             let tag = conn
                 .get_property(false, hud.panel.window, atom, AtomEnum::CARDINAL, 0, 1)?

@@ -11,7 +11,7 @@ use super::*;
 use crate::frame::TransmittedObservations;
 use crate::models::{
     AddressabilityVerdict, OutputId, PlaybackKey, SPEECH_STOP, TurnAuthority,
-    brain::{PromptEpoch, history::SessionMemory},
+    brain::{self, PromptEpoch, history::SessionMemory},
 };
 
 const DEFERRED_LIMIT: usize = 256;
@@ -28,7 +28,10 @@ pub(super) struct ToolCall {
 
 pub(super) struct Destination {
     pub origin: ProposalOrigin,
-    pub caller: Option<Reply<ResultMsg>>,
+    pub caller: Option<Reply<Submission>>,
+    pub options: SubmitOptions,
+    pub still: bool,
+    pub post_frame: Option<Box<Observation>>,
     pub tool: Option<String>,
     pub grant: Option<GrantLease>,
     pub command_reply: Option<Reply<()>>,
@@ -40,6 +43,9 @@ impl Destination {
         Self {
             origin,
             caller: None,
+            options: SubmitOptions::default(),
+            still: false,
+            post_frame: None,
             tool: None,
             grant: None,
             command_reply: None,
@@ -140,14 +146,14 @@ pub(super) enum BrainStep {
     Cancelled,
     Event(BrainEvent, ProposalOrigin),
     // Reserve the rejected call's place in the ordered response stream.
-    Reject(Envelope, ProposalOrigin),
+    Reject(Envelope, ProposalOrigin, bool),
 }
 
 impl BrainStep {
     fn envelope(&self) -> Option<(&Envelope, u64)> {
         match self {
             Self::Event(BrainEvent::Update { envelope, .. }, origin)
-            | Self::Reject(envelope, origin) => Some((envelope, origin.turn_id)),
+            | Self::Reject(envelope, origin, _) => Some((envelope, origin.turn_id)),
             _ => None,
         }
     }
@@ -162,7 +168,7 @@ struct Playing {
 pub(super) struct Dialogue {
     playing: Option<Playing>,
     pub(super) frames: TransmittedObservations,
-    epoch: Option<PromptEpoch>,
+    pub(super) epoch: Option<PromptEpoch>,
     memory_reload: Option<Arc<crate::config::EpochSnapshot>>,
     events: stream::Peekable<stream::Fuse<Output<BrainEvent>>>,
     deferred: VecDeque<BrainStep>,
@@ -178,6 +184,7 @@ pub(super) struct Dialogue {
     execution_epoch: ExecutionEpoch,
     pub deadline: Option<Instant>,
     pub dormant: bool,
+    pub still_enabled: bool,
     pub input: mpsc::Sender<BrainInput>,
     _cancel: tokio_util::sync::DropGuard,
 }
@@ -245,8 +252,11 @@ impl Dialogue {
                 >= MAX_QUEUED_UPDATES
             {
                 if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
-                    self.deferred
-                        .push_back(BrainStep::Reject(envelope.clone(), self.origin()));
+                    self.deferred.push_back(BrainStep::Reject(
+                        envelope.clone(),
+                        self.origin(),
+                        ControlValidation::still_request(update),
+                    ));
                 }
                 return Ok(());
             }
@@ -432,12 +442,47 @@ impl Dialogue {
         self.opening_generation = generation;
     }
 
-    fn connected(&self) -> bool {
+    pub(super) fn connected(&self) -> bool {
         !self.eof && !self.input.is_closed()
     }
 
-    fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
-        self.pending_feedback.push_back(input);
+    pub(super) fn can_point(&self, observation_id: u64, revision: u64) -> bool {
+        self.epoch.is_some()
+            && self.connected()
+            && !self.dormant
+            && self.finishing == 0
+            && self.frames.visible_id(observation_id, revision).is_some()
+    }
+
+    pub(super) fn enqueue(
+        &mut self,
+        input: BrainInput,
+        latest: Option<&Observation>,
+        revision: u64,
+    ) {
+        // Keep both edges of a short hold, coalescing only queued movement.
+        if let BrainInput::Pointing {
+            epoch,
+            cue,
+            scene_revision,
+            ..
+        } = &input
+            && cue.point.is_some()
+            && let Some(BrainInput::Pointing {
+                epoch: last_epoch,
+                cue: last,
+                scene_revision: last_revision,
+                ..
+            }) = self.pending_feedback.back_mut()
+            && last_epoch == epoch
+            && last_revision == scene_revision
+            && last.observation_id == cue.observation_id
+            && last.point.is_some()
+        {
+            *last = *cue;
+        } else {
+            self.pending_feedback.push_back(input);
+        }
         if let Some(observation) = latest {
             self.frames.offer(observation, revision);
             self.pending_feedback.push_back(BrainInput::Observation {
@@ -481,7 +526,9 @@ impl Dialogue {
 fn feedback(item: &BrainInput) -> bool {
     matches!(
         item,
-        BrainInput::ToolResult { .. } | BrainInput::Observation { .. }
+        BrainInput::ToolResult { .. }
+            | BrainInput::Observation { .. }
+            | BrainInput::Pointing { .. }
     )
 }
 
@@ -502,6 +549,39 @@ fn dictation(text: &str) -> Option<&str> {
         rest
     };
     (!rest.is_empty()).then_some(rest)
+}
+
+impl ControlHandle {
+    /// Preflight attached prompts before borrowing execution authority. The
+    /// owner still checks origin, live focus and permissions for local commands.
+    pub(crate) fn can_route_prompt(&self, origin: CommandOrigin, text: &str) -> bool {
+        !self.brain_disabled
+            || (origin.can_remember() && RememberIntent::parse(text).is_some())
+            || (origin == CommandOrigin::CommittedSpeech && dictation(text).is_some())
+            || instant::parse(text).is_some()
+            || browser_candidate(text)
+    }
+}
+
+// Only these local phrases need foreground evidence before we know whether
+// a Brain is required. The actual shortcut still comes from parse_browser.
+fn browser_candidate(text: &str) -> bool {
+    if text.trim().chars().count() > 80 {
+        return false;
+    }
+    let phrase = text
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let phrase = phrase.trim_end_matches(['.', '!', '。', '！']);
+    matches!(phrase, "next tab" | "下一个标签页")
+        || matches!(phrase, "previous tab" | "prev tab" | "上一个标签页")
+        || matches!(phrase, "select all" | "全选")
+        || matches!(phrase, "reload" | "refresh" | "刷新" | "刷新页面")
+        || matches!(phrase, "back" | "go back" | "后退" | "返回上一页")
+        || matches!(phrase, "forward" | "go forward" | "前进")
+        || matches!(phrase, "find" | "查找" | "页内查找")
 }
 
 struct RememberIntent<'a>(&'a str);
@@ -653,6 +733,24 @@ impl Owner {
                 .then(|| instant::parse(&text))
                 .flatten()
         };
+        self.admit_command(origin, text, reply, instant).await;
+    }
+
+    pub(super) fn reject_command(&self, reply: Option<CommandReply>, error: ControlError) {
+        if let Some(reply) = reply {
+            reply.reject(error);
+        } else {
+            self.report_error(error);
+        }
+    }
+
+    pub(super) async fn admit_command(
+        &mut self,
+        origin: CommandOrigin,
+        text: String,
+        reply: Option<CommandReply>,
+        instant: Option<Update>,
+    ) {
         let external_voice_grant = origin == CommandOrigin::CommittedSpeech
             && reply.is_some()
             && self.voice_grant.is_none()
@@ -709,13 +807,33 @@ impl Owner {
                         None => {}
                     }
                 }
-                Err(error) => {
-                    if let Some(reply) = reply {
-                        reply.reject(error)
-                    } else {
-                        self.report_error(error)
-                    }
-                }
+                Err(error) => self.reject_command(reply, error),
+            }
+            return;
+        }
+        if instant.is_none() && brain::is_disabled(&self.models.brain) {
+            let caps = self.desktop.capabilities();
+            if caps.capture
+                && caps.input_injection
+                && self.browser_check.is_none()
+                && browser_candidate(&text)
+            {
+                // A shortcut needs live focus. Keep the check cancellable and
+                // leave the client's observation and current Turn untouched.
+                let work = self.work();
+                let request = self.config.capture.clone();
+                self.browser_check = Some(Box::pin(async move {
+                    let shortcut = work
+                        .wait(work.desktop.observe_passive(request))
+                        .await
+                        .and_then(|frame| {
+                            instant::parse_browser(&text, frame.active_window.as_ref())
+                                .ok_or_else(|| brain::no_brain_selected().into())
+                        });
+                    (origin, text, reply, shortcut)
+                }));
+            } else {
+                self.reject_command(reply, brain::no_brain_selected().into());
             }
             return;
         }
@@ -830,8 +948,10 @@ impl Owner {
     }
 
     pub(super) fn start_turn(&mut self, prompt: BrainInput) {
+        let still_enabled = self.still_enabled();
         if let Some(brain) = &mut self.dialogue
             && brain.dormant
+            && brain.still_enabled == still_enabled
             && brain.connected()
         {
             brain.dormant = false;
@@ -868,8 +988,12 @@ impl Owner {
             }
             item
         });
-        let events = self.models.brain.open(ctx, inputs.boxed());
+        let still_enabled = self.still_enabled();
+        let events = brain::STILL_EXPORT.sync_scope(still_enabled, || {
+            self.models.brain.open(ctx, inputs.boxed())
+        });
         Dialogue {
+            still_enabled,
             playing: None,
             epoch: None,
             memory_reload: None,
@@ -1010,6 +1134,7 @@ impl Owner {
                         ..
                     })
                     | ResultMsg::Executed { .. }
+                    | ResultMsg::StillExported { .. }
                     | ResultMsg::Block(BlockOutcome::Completed {
                         completed_steps: 1..,
                     }),
@@ -1023,18 +1148,26 @@ impl Owner {
         if let (Some(command_id), Some(brain)) = (reply.tool, &mut self.dialogue)
             && brain.connected()
         {
+            // Even refusal must not implicitly upload the clean source or a local error.
             let result = match &result {
+                Ok(msg @ ResultMsg::StillExported { .. }) => msg.clone(),
+                _ if reply.still => ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into()),
                 Ok(msg) => msg.clone(),
                 Err(error) => ResultMsg::Failed(error.to_string()),
             };
+            let frame = self
+                .last
+                .as_ref()
+                .filter(|_| !reply.still && !matches!(result, ResultMsg::StillExported { .. }));
             brain.enqueue(
                 BrainInput::ToolResult { command_id, result },
-                self.last.as_ref(),
+                frame,
                 self.status.scene_revision,
             );
         }
         if let Some(caller) = reply.caller {
-            let _ = caller.send(result);
+            let _ =
+                caller.send(result.map(|message| (message, reply.post_frame.map(|frame| *frame))));
         } else if reply.command_reply.is_some() || (self.instant_turn && self.pending.is_none()) {
             let outcome = result.and_then(|msg| match msg {
                 ResultMsg::Failed(reason)
@@ -1083,10 +1216,11 @@ impl Owner {
                 return;
             }
             Ok(BrainStep::Event(event, origin)) => (event, origin),
-            Ok(BrainStep::Reject(envelope, origin)) => {
+            Ok(BrainStep::Reject(envelope, origin, still)) => {
                 self.respond(
                     Destination {
                         tool: Some(envelope.command_id),
+                        still,
                         ..Destination::new(origin)
                     },
                     Ok(self.nack("Too many queued updates")),
@@ -1142,6 +1276,12 @@ impl Owner {
                         .begin_epoch(self.last.as_ref(), self.status.scene_revision);
                     brain.epoch = Some(started);
                     brain.flush_memory();
+                    if matches!(self.input_use, InputUse::Pointing(_)) {
+                        self.input_use = InputUse::Free;
+                        if let Err(error) = self.paint_pointing().await {
+                            self.report_error(error);
+                        }
+                    }
                 }
             }
             BrainEvent::BarrierReady(rotation) => {
@@ -1218,6 +1358,12 @@ impl Owner {
                 self.start_playback();
             }
             BrainEvent::Finished => {
+                if matches!(self.input_use, InputUse::Pointing(_)) {
+                    self.retire_pointing();
+                    if let Err(error) = self.paint_pointing().await {
+                        self.report_error(error);
+                    }
+                }
                 let brain = self.dialogue.as_mut().unwrap();
                 if brain.dormant && brain.eof {
                     self.dialogue = None;
@@ -1511,6 +1657,11 @@ impl Owner {
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    return;
+                }
+                if brain::is_disabled(&self.models.brain) {
+                    self.command(CommandOrigin::CommittedSpeech, text, None)
+                        .await;
                     return;
                 }
                 self.speech

@@ -27,6 +27,71 @@ impl Rect {
         Ok(())
     }
 
+    /// Infer a Wayland scale from integer logical dimensions. Prefer the
+    /// fractional-scale protocol's 1/120 steps only when both axes round-trip.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub(super) fn output_scale(self, (width, height): (u32, u32)) -> Option<f64> {
+        if width == 0 || height == 0 || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let sx = f64::from(width) / f64::from(self.width);
+        let sy = f64::from(height) / f64::from(self.height);
+        if (sx - sy).abs() > 0.1 {
+            return None;
+        }
+        let inferred = (sx + sy) * 0.5;
+        let scale = (inferred * 120.).round() / 120.;
+        if scale > 0.
+            && (f64::from(width) / scale).round() == f64::from(self.width)
+            && (f64::from(height) / scale).round() == f64::from(self.height)
+        {
+            Some(scale)
+        } else {
+            Some(inferred)
+        }
+    }
+
+    /// Map two half-open edges, not an offset and a separately rounded size.
+    /// Reject regions that span outputs with different coordinate systems.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    pub(super) fn project_region(self, region: Rect, dest: Rect) -> Option<Rect> {
+        let axis = |start: i32, size: u32, pos: i32, len: u32, origin: i32, pixels: u32| {
+            let offset = pos.abs_diff(start);
+            let end = offset.checked_add(len)?;
+            if pos < start || end > size || len == 0 {
+                return None;
+            }
+            let edge = |v: u32| {
+                ((u64::from(v) * u64::from(pixels) + u64::from(size / 2)) / u64::from(size)) as u32
+            };
+            let first = edge(offset);
+            let width = edge(end) - first;
+            (width > 0).then_some((origin.checked_add_unsigned(first)?, width))
+        };
+        let (x, width) = axis(
+            self.x,
+            self.width,
+            region.x,
+            region.width,
+            dest.x,
+            dest.width,
+        )?;
+        let (y, height) = axis(
+            self.y,
+            self.height,
+            region.y,
+            region.height,
+            dest.y,
+            dest.height,
+        )?;
+        Some(Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
     pub fn contains(self, x: i32, y: i32) -> bool {
         x >= self.x
             && y >= self.y

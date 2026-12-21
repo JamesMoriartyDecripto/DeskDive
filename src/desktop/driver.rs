@@ -54,8 +54,14 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError>;
     fn click_count(&self, _count: u8) {}
     fn wheel(&self, delta: i32) -> Result<(), DesktopError>;
-    fn before_key(&self, _key: &str, _pressed: bool) -> Result<(), DesktopError> {
-        Ok(())
+    fn before_key_down(
+        &self,
+        _key: &str,
+        _held: &[String],
+        _token: &CancellationToken,
+        _interrupted: &CancellationToken,
+    ) -> impl Future<Output = Result<(), DesktopError>> + Send {
+        async { Ok(()) }
     }
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError>;
     fn paste_chord(&self) -> Vec<String> {
@@ -67,6 +73,14 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     }
     fn type_text(&self, text: &str) -> impl Future<Output = Result<(), DesktopError>> + Send;
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
+    fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
+        None
+    }
+    fn text_entry_evidence(
+        &self,
+    ) -> impl Future<Output = Result<TextEntryEvidence, DesktopError>> + Send {
+        async { Ok(TextEntryEvidence::Unavailable) }
+    }
     fn caps(&self) -> Capabilities;
     fn capture_backend(&self) -> Option<&'static str> {
         None
@@ -321,10 +335,6 @@ impl<D: Driver> Action<'_, D> {
     }
 
     fn set(&self, input: Held, pressed: bool) -> Result<(), DesktopError> {
-        if pressed && let Held::Key(key) = &input {
-            self.check()?;
-            self.driver.before_key(key, true)?;
-        }
         let mut held = self.driver.core().held.lock().unwrap();
         self.check()?;
         if pressed {
@@ -537,7 +547,11 @@ impl<D: Driver> Action<'_, D> {
                 if chord.is_empty() || chord.iter().any(String::is_empty) {
                     return Err(DesktopError::InvalidInput("chord".into()));
                 }
-                for key in chord {
+                for (index, key) in chord.iter().enumerate() {
+                    // Earlier keys can move focus. Probe outside the held-input lock.
+                    self.driver
+                        .before_key_down(key, &chord[..index], &self.token, &self.interrupted)
+                        .await?;
                     self.set(Held::Key(key.clone()), true)?;
                     tokio::task::yield_now().await;
                 }
@@ -625,6 +639,14 @@ impl<D: Driver> DesktopBackend for D {
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         self.input_events()
+    }
+
+    fn review_scroll_owner(&self, event: &InputEvent) -> Option<u64> {
+        Driver::review_scroll_owner(self, event)
+    }
+
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        Box::pin(Driver::text_entry_evidence(self))
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {

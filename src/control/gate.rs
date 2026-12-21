@@ -17,12 +17,15 @@ pub(super) const INEFFECTIVE_REASON: &str =
 #[derive(Default)]
 pub(super) struct ProgressGuard {
     ineffective: u8,
-    pending: Option<Observation>,
+    pending: Option<(bool, Observation)>,
 }
 
 pub(super) enum ActionProgress {
     Compared(bool),
-    AwaitingCapture(Box<Observation>),
+    AwaitingCapture {
+        is_move: bool,
+        before: Box<Observation>,
+    },
 }
 
 impl ProgressGuard {
@@ -30,16 +33,25 @@ impl ProgressGuard {
         self.ineffective < 2 && self.pending.is_none()
     }
 
-    pub fn captured(&mut self, frame: &Observation) {
+    pub fn awaiting_capture(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Returns true when this frame settled a deferred action.
+    pub fn captured(&mut self, frame: &Observation) -> bool {
         if self
             .pending
             .as_ref()
-            .is_some_and(|before| before.observation_id != frame.observation_id)
-            && let Some(before) = self.pending.take()
+            .is_some_and(|(_, before)| before.observation_id != frame.observation_id)
+            && let Some((is_move, before)) = self.pending.take()
         {
             // Only the first two samples may wait for the next capture.
-            self.record(ActionProgress::Compared(progressed(&before, frame)));
+            self.record(ActionProgress::Compared(progressed_for(
+                is_move, &before, frame,
+            )));
+            return true;
         }
+        false
     }
 
     pub fn observe(&mut self, before: &Observation, after: &Observation) {
@@ -51,8 +63,8 @@ impl ProgressGuard {
     pub fn record(&mut self, sample: ActionProgress) -> bool {
         let progress = match sample {
             ActionProgress::Compared(value) => value,
-            ActionProgress::AwaitingCapture(before) => {
-                self.pending = Some(*before);
+            ActionProgress::AwaitingCapture { is_move, before } => {
+                self.pending = Some((is_move, *before));
                 return false;
             }
         };
@@ -267,20 +279,24 @@ pub(super) fn destructive(label: &str) -> bool {
         })
 }
 
-/// Whether an update acts on the desktop (moves or clicks the pointer, presses
-/// keys, types, opens or focuses things) as opposed to looking at it, drawing on
-/// the HUD or stopping. Matched exhaustively, so a new kind of update has to be
-/// placed on one side or the other.
-pub(super) fn acts_on_desktop(update: &Update) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Effect {
+    ReadOnly,
+    DesktopInput,
+    StillExport,
+}
+
+pub(super) fn effect(update: &Update) -> Effect {
     match update {
-        Update::SemanticAction { .. } | Update::Block(_) => true,
+        Update::StillExport => Effect::StillExport,
+        Update::SemanticAction { .. } | Update::Block(_) => Effect::DesktopInput,
         Update::Ready(action) => match action {
             Action::Move { .. }
             | Action::Click { .. }
             | Action::Drag { .. }
             | Action::Scroll { .. }
             | Action::Key { .. }
-            | Action::Text(_) => true,
+            | Action::Text(_) => Effect::DesktopInput,
             Action::Inspect { .. }
             | Action::Wait(_)
             | Action::Stop
@@ -288,16 +304,46 @@ pub(super) fn acts_on_desktop(update: &Update) -> bool {
             | Action::Box { .. }
             | Action::Arrow { .. }
             | Action::Label { .. }
-            | Action::Clear => false,
+            | Action::Clear => Effect::ReadOnly,
         },
         Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_) | Update::SceneDelta { .. } => {
-            false
+            Effect::ReadOnly
         }
     }
 }
 
 pub(super) fn single_backspace(update: &Update) -> bool {
     matches!(update, Update::Ready(Action::Key { chord }) if matches!(chord.as_slice(), [key] if key.eq_ignore_ascii_case("backspace")))
+}
+
+fn printable(key: &str) -> bool {
+    key.eq_ignore_ascii_case("space")
+        || (key.chars().count() == 1 && !key.starts_with(char::is_control))
+}
+
+fn command_modifier(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "cmd" | "command" | "meta" | "super" | "win"
+    )
+}
+
+pub(super) fn protected_entry(update: &Update) -> bool {
+    match update {
+        Update::Ready(Action::Text(_)) => true,
+        Update::SemanticAction { intent, .. } => intent.eq_ignore_ascii_case("clipboard_paste"),
+        Update::Ready(Action::Key { chord }) => {
+            let command = chord
+                .iter()
+                .position(|key| command_modifier(key))
+                .unwrap_or(chord.len());
+            chord[..command].iter().any(|key| printable(key))
+                || chord[command..]
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case("v"))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn editable(observation: &Observation) -> bool {
@@ -388,13 +434,56 @@ pub(super) fn summary(update: &Update) -> String {
     detail.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewDetails> {
+pub(super) fn details(
+    update: &Update,
+    application: Option<String>,
+) -> Arc<crate::overlay::ReviewDetails> {
     use crate::overlay::{ReviewAction, ReviewDetails};
+    if application.is_some() {
+        // Show the operation and its extent without echoing private input.
+        let action = match update {
+            Update::Ready(Action::Text(text)) => ReviewAction::Text {
+                characters: text.chars().count(),
+            },
+            Update::SemanticAction { target, .. } => ReviewAction::Paste {
+                characters: (!target.is_empty()).then(|| target.chars().count()),
+            },
+            Update::Ready(Action::Key { chord }) if chord.iter().all(|key| printable(key)) => {
+                ReviewAction::Text {
+                    characters: chord.len(),
+                }
+            }
+            Update::Ready(Action::Key { chord }) => {
+                let mut chord = chord.clone();
+                for key in chord.iter_mut().take_while(|key| !command_modifier(key)) {
+                    if printable(key) {
+                        *key = "*".into();
+                    }
+                }
+                ReviewAction::Key { chord }
+            }
+            _ => unreachable!("only protected entry can have an unknown focus"),
+        };
+        return Arc::new(ReviewDetails {
+            action,
+            target: None,
+            application,
+            display: None,
+            effect: None,
+        });
+    }
     let target_text = |t: &Target| match t {
         Target::Query(q) => Some(q.trim().to_owned()).filter(|s| !s.is_empty()),
         Target::Point(p) => Some(format!("{:.0}%, {:.0}%", p.x * 100., p.y * 100.)),
     };
     let d = match update {
+        Update::StillExport => ReviewDetails {
+            action: ReviewAction::StillExport,
+            target: None,
+            application: None,
+            display: None,
+            effect: None,
+        },
         Update::Block(block) => ReviewDetails {
             action: ReviewAction::Block {
                 steps: block.steps().len(),
@@ -506,46 +595,157 @@ pub(super) fn details(update: &Update) -> std::sync::Arc<crate::overlay::ReviewD
     std::sync::Arc::new(d)
 }
 
-// The frozen observation has no element identity. Require the same focus,
-// display layout and image, allowing only small per-channel capture noise or
-// a strictly isolated vertical blinking text caret.
-// The human pointer can move independently of the target during confirmation.
-pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
-    const MAX_CHANNEL_DRIFT: u8 = 8;
-    if before.bounds != after.bounds
-        || before.monitors != after.monitors
-        || before.active_window != after.active_window
-        || before.frame.dimensions() != after.frame.dimensions()
-    {
-        return Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into());
+pub(super) fn on_display(
+    action: &ResolvedAction,
+    monitors: &[crate::desktop::MonitorInfo],
+) -> bool {
+    let inside = |(x, y)| {
+        action.bounds.contains(x, y)
+            && (monitors.is_empty() || monitors.iter().any(|m| m.bounds.contains(x, y)))
+    };
+    match action.step {
+        ResolvedStep::Click { target, .. }
+        | ResolvedStep::Scroll { target, .. }
+        | ResolvedStep::Move(target) => inside(target.point),
+        ResolvedStep::Drag { from, to } => inside(from.point) && inside(to.point),
+        _ => true,
     }
-    if before.frame == after.frame {
-        return Gate::Allow;
+}
+
+fn display_scale(frame: &Observation, roi: Rect) -> Option<f64> {
+    let right = roi.x.checked_add_unsigned(roi.width.checked_sub(1)?)?;
+    let bottom = roi.y.checked_add_unsigned(roi.height.checked_sub(1)?)?;
+    frame
+        .monitors
+        .iter()
+        .find(|m| m.bounds.contains(roi.x, roi.y) && m.bounds.contains(right, bottom))
+        .map(|m| m.scale_factor)
+}
+
+// FrameGate identifies a single stroke but doesn't expose its extent. Keep
+// the two-pixel limit unless the whole stroke belongs to one native 2x display.
+fn caret_fits(before: &Observation, after: &Observation, roi: Rect, allow_retina: bool) -> bool {
+    let bounds = before.bounds;
+    let native = allow_retina && before.frame.dimensions() == (bounds.width, bounds.height);
+    if native && display_scale(before, roi) == Some(2.0) {
+        return true;
     }
-    let (w, h) = before.frame.dimensions();
-    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
-    let mut changed = 0u32;
-    for row in 0..h {
-        for col in 0..w {
-            let a = before.frame.get_pixel(col, row).0;
-            let b = after.frame.get_pixel(col, row).0;
-            if (0..4).all(|i| a[i].abs_diff(b[i]) <= MAX_CHANNEL_DRIFT) {
-                continue;
-            }
-            changed += 1;
-            left = left.min(col);
-            right = right.max(col + 1);
-            top = top.min(row);
-            bottom = bottom.max(row + 1);
-            if right - left > 2 || bottom - top > 48 {
-                return Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into());
+    let Some((x, y, width, height)) = crate::frame::frame_roi(before, roi) else {
+        return false;
+    };
+    let (mut left, mut top, mut right, mut bottom) = (x + width, y + height, x, y);
+    for row in y..y + height {
+        for col in x..x + width {
+            let a = before.frame.get_pixel(col, row);
+            let b = after.frame.get_pixel(col, row);
+            if (0..3).any(|c| a[c].abs_diff(b[c]) > 3) {
+                left = left.min(col);
+                top = top.min(row);
+                right = right.max(col);
+                bottom = row;
             }
         }
     }
-    if changed == 0 || (bottom - top >= 4 && changed == (right - left) * (bottom - top)) {
-        Gate::Allow
-    } else {
-        Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
+    if right - left < 2 {
+        return true;
+    }
+    let (Some(x), Some(y)) = (
+        bounds.x.checked_add_unsigned(left),
+        bounds.y.checked_add_unsigned(top),
+    ) else {
+        return false;
+    };
+    native
+        && display_scale(
+            before,
+            Rect {
+                x,
+                y,
+                width: right - left + 1,
+                height: bottom - top + 1,
+            },
+        ) == Some(2.0)
+}
+
+// The human pointer can move independently of the target during confirmation.
+pub(super) fn recheck(
+    before: &Observation,
+    after: &Observation,
+    pin: &ResolvedAction,
+) -> Result<(), ReviewRejection> {
+    use crate::frame::{FrameGate, RoiComparison};
+    if before.bounds != after.bounds
+        || before.bounds != pin.bounds
+        || before.monitors != after.monitors
+        || before.frame.dimensions() != after.frame.dimensions()
+        || !on_display(pin, &after.monitors)
+    {
+        return Err(ReviewRejection::DisplayChanged);
+    }
+    if before.active_window != after.active_window {
+        return Err(ReviewRejection::FocusChanged);
+    }
+    // A passive sample or a collapsed raster cannot establish the reviewed
+    // location, even if both buffers are byte-for-byte equal.
+    let (width, height) = before.frame.dimensions();
+    if pin.observation_id != before.observation_id
+        || before.observation_id == 0
+        || after.observation_id == 0
+        || width < before.bounds.width.min(2)
+        || height < before.bounds.height.min(2)
+    {
+        return Err(ReviewRejection::EvidenceUnavailable);
+    }
+    if before.frame == after.frame {
+        return Ok(());
+    }
+    // A stroke over a pin could be a changed glyph. Check each endpoint
+    // independently, even when its box coincides with the focused window.
+    let frames = FrameGate::default();
+    let check_target = |target: ResolvedTarget| {
+        let roi = target
+            .bounds
+            .or_else(|| motion::target_roi(before.bounds, target, None))
+            .ok_or(ReviewRejection::EvidenceUnavailable)?;
+        match frames.compare_roi(before, after, roi) {
+            RoiComparison::Unchanged => Ok(()),
+            RoiComparison::Inconclusive => Err(ReviewRejection::EvidenceUnavailable),
+            _ => Err(ReviewRejection::TargetChanged),
+        }
+    };
+    let allow_retina = match &pin.step {
+        ResolvedStep::Move(target)
+        | ResolvedStep::Click { target, .. }
+        | ResolvedStep::Scroll { target, .. } => {
+            check_target(*target)?;
+            true
+        }
+        ResolvedStep::Drag { from, to } => {
+            check_target(*from)?;
+            check_target(*to)?;
+            true
+        }
+        // Without a spatial pin, the wider caret exception is specific to
+        // plain Enter. It must not extend to destructive key combinations.
+        ResolvedStep::Key { chord } => matches!(chord.as_slice(), [key]
+            if matches!(key.to_ascii_lowercase().as_str(), "enter" | "return" | "kp_enter")),
+        _ => false,
+    };
+    // Quartz projects a spanning window using one display's scale, which
+    // can omit content on the far side. Use the full capture when uncertain.
+    let roi = before
+        .active_window
+        .as_ref()
+        .and_then(|w| w.bounds)
+        .filter(|r| {
+            display_scale(before, *r).is_some() && crate::frame::frame_roi(before, *r).is_some()
+        })
+        .unwrap_or(before.bounds);
+    match frames.compare_roi(before, after, roi) {
+        RoiComparison::Unchanged => Ok(()),
+        RoiComparison::CursorFlickerOnly if caret_fits(before, after, roi, allow_retina) => Ok(()),
+        RoiComparison::Inconclusive => Err(ReviewRejection::EvidenceUnavailable),
+        _ => Err(ReviewRejection::TargetChanged),
     }
 }
 
@@ -575,17 +775,22 @@ mod tests {
         let base = image::RgbaImage::from_pixel(64, 48, image::Rgba([10, 10, 10, 255]));
         let before = obs_with(base.clone());
 
+        let pin = ResolvedAction {
+            observation_id: before.observation_id,
+            bounds: before.bounds,
+            step: ResolvedStep::Text("x".into()),
+        };
         let mut caret = base.clone();
         for y in 10..26 {
             caret.put_pixel(20, y, image::Rgba([240, 240, 240, 255]));
         }
-        assert_eq!(recheck(&before, &obs_with(caret)), Gate::Allow);
+        assert_eq!(recheck(&before, &obs_with(caret), &pin), Ok(()));
 
         let mut dot = base.clone();
         dot.put_pixel(20, 10, image::Rgba([240, 240, 240, 255]));
         assert!(matches!(
-            recheck(&before, &obs_with(dot)),
-            Gate::Block(reason) if reason == crate::ui_copy::ERR_DRIFT_CANCELLED
+            recheck(&before, &obs_with(dot), &pin),
+            Err(ReviewRejection::TargetChanged)
         ));
 
         let mut wide = base;
@@ -595,8 +800,8 @@ mod tests {
             }
         }
         assert!(matches!(
-            recheck(&before, &obs_with(wide)),
-            Gate::Block(reason) if reason == crate::ui_copy::ERR_DRIFT_CANCELLED
+            recheck(&before, &obs_with(wide), &pin),
+            Err(ReviewRejection::TargetChanged)
         ));
     }
 

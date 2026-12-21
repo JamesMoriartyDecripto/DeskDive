@@ -24,6 +24,15 @@ async fn until(mut done: impl FnMut() -> bool) {
     .unwrap();
 }
 
+#[test]
+fn annotation_sharing_is_opt_in_and_a_noop_surface_cannot_attest_a_still_notice() {
+    use deskdive::config::UiSettings;
+    assert!(!UiSettings::default().share_annotations);
+    let ui: UiSettings = toml::from_str("share_annotations = true").unwrap();
+    assert!(ui.share_annotations);
+    assert!(!NoopOverlay::new().is_visible_surface());
+}
+
 #[tokio::test]
 async fn accepted_editor_command_survives_annotations_and_retires_with_the_turn() {
     let hud = Arc::new(Recorder::default());
@@ -1201,6 +1210,187 @@ async fn overlay_localized_decision_regions_scale_with_the_display() {
 }
 
 #[tokio::test]
+async fn pill_gestures_toggle_once_or_snap_and_keep_the_acknowledged_anchor() {
+    use deskdive::config::HudAnchor;
+    use futures::{FutureExt, StreamExt};
+    let hud = FakeOverlay::with_options(HudOptions {
+        scale: Some(1.5),
+        ..Default::default()
+    });
+    let mut actions = hud.panel_actions();
+    let mut events = hud.events();
+    let mut scene = companion_scene(PillState::Ready);
+    scene.bounds.x = -960;
+    hud.present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let initial = hud.render().unwrap().unwrap().layout;
+    let (x, y) = (initial.bounds.x + 66, initial.bounds.y + 33);
+    hud.press(x, y);
+    hud.motion(x + 7, y);
+    assert!(!hud.panel_open());
+    hud.release(x + 7, y);
+    assert!(hud.panel_open());
+    assert!(actions.next().now_or_never().is_none());
+    hud.render().unwrap();
+    let targets = hud.panel_targets();
+    assert!(!targets.is_empty());
+    hud.press(x, y);
+    hud.cancel_drag();
+    assert_eq!(hud.panel_targets(), targets);
+    hud.click(66, 33);
+    assert!(!hud.panel_open());
+
+    hud.press(x, y);
+    hud.motion(x + 8, y);
+    assert_eq!(
+        hud.render().unwrap().unwrap().layout.bounds.x,
+        initial.bounds.x + 8
+    );
+    hud.motion(-1000, 620);
+    let moved = hud.render().unwrap().unwrap().layout;
+    assert_eq!(moved.bounds.x, -960);
+    assert_eq!(moved.bounds.y + moved.bounds.height as i32, 600);
+    assert_eq!(moved.stop, initial.stop);
+    hud.release(-1000, 620);
+    assert_eq!(
+        actions.next().now_or_never(),
+        Some(Some(PanelAction::SetHudAnchor(HudAnchor::BottomLeft)))
+    );
+    assert!(actions.next().now_or_never().is_none());
+    assert!(events.next().now_or_never().is_none());
+    assert!(!hud.panel_open());
+
+    hud.set_hud_anchor(HudAnchor::MiddleRight);
+    hud.present_hud(scene, HudContext::default()).await.unwrap();
+    let docked = hud.render().unwrap().unwrap().layout.bounds;
+    assert_eq!(docked.x + docked.width as i32, 0);
+    assert_eq!(docked.y + docked.height as i32 / 2, 300);
+}
+
+#[tokio::test]
+async fn pill_stop_stays_live_at_all_six_fractional_scale_docks() {
+    use deskdive::config::HudAnchor::*;
+    use futures::{FutureExt, StreamExt};
+    let hud = FakeOverlay::with_options(HudOptions {
+        scale: Some(1.5),
+        ..Default::default()
+    });
+    let mut actions = hud.panel_actions();
+    let mut events = hud.events();
+    let mut scene = companion_scene(PillState::Paused);
+    scene.bounds.x = -960;
+    hud.present_hud(scene, HudContext::default()).await.unwrap();
+    let mut face = hud.render().unwrap().unwrap().layout;
+    let stop = face.stop.unwrap();
+    let right = -(face.bounds.width as i32);
+    for (anchor, x, y, left, top) in [
+        (TopLeft, -900, 30, -960, 18),
+        (TopRight, -40, 30, right, 18),
+        (MiddleLeft, -900, 300, -960, 267),
+        (MiddleRight, -40, 300, right, 267),
+        (BottomLeft, -900, 590, -960, 534),
+        (BottomRight, -40, 590, right, 534),
+    ] {
+        hud.press(face.bounds.x + 66, face.bounds.y + 33);
+        hud.motion(x, y);
+        hud.release(x, y);
+        assert_eq!(
+            actions.next().now_or_never(),
+            Some(Some(PanelAction::SetHudAnchor(anchor)))
+        );
+        hud.set_hud_anchor(anchor);
+        face = hud.render().unwrap().unwrap().layout;
+        assert_eq!((face.bounds.x, face.bounds.y), (left, top));
+        assert_eq!(face.stop, Some(stop));
+        assert!(face.resume.is_some() && !hud.panel_open());
+        hud.press(left + stop.x + 5, top + stop.y + 5);
+        hud.release(-480, 300);
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            OverlayEvent::StopClicked
+        );
+        assert!(actions.next().now_or_never().is_none());
+        assert!(events.next().now_or_never().is_none());
+    }
+}
+
+#[tokio::test]
+async fn pill_cancellation_stop_and_acp_takeover_discard_the_pending_release() {
+    use deskdive::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
+    use futures::{FutureExt, StreamExt};
+    let hud = FakeOverlay::new();
+    let mut actions = hud.panel_actions();
+    let mut events = hud.events();
+    let scene = companion_scene(PillState::Running);
+    hud.present_hud(scene.clone(), HudContext::default())
+        .await
+        .unwrap();
+    let initial = hud.render().unwrap().unwrap().layout;
+    let start = || {
+        hud.press(initial.bounds.x + 44, initial.bounds.y + 22);
+        hud.motion(30, 540);
+        let moved = hud.render().unwrap().unwrap().layout;
+        assert_ne!(moved.bounds, initial.bounds);
+        moved
+    };
+    for cancel in [FakeOverlay::cancel_drag, FakeOverlay::focus_lost] {
+        start();
+        cancel(&hud);
+        hud.release(30, 540);
+        assert_eq!(hud.render().unwrap().unwrap().layout.bounds, initial.bounds);
+    }
+    let moved = start();
+    let stop = moved.stop.unwrap();
+    hud.press(moved.bounds.x + stop.x + 10, moved.bounds.y + stop.y + 10);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    hud.release(30, 540);
+
+    start();
+    let card = TrustedPresentation::AgentPermission {
+        presentation_id: 9,
+        uplink_name: "codex".into(),
+        request: AgentPermissionRequest {
+            job_ref: JobRef(uuid::Uuid::new_v4()),
+            request_id: "req".into(),
+            title: "Run tests".into(),
+            allow_once: Some("once".into()),
+            reject_once: None,
+        },
+    };
+    hud.present_trusted(scene, HudContext::default(), card.clone())
+        .await
+        .unwrap();
+    let review = hud.render().unwrap().unwrap().layout;
+    let allow = review.confirm.unwrap();
+    hud.release(
+        review.bounds.x + allow.x + 10,
+        review.bounds.y + allow.y + 10,
+    );
+    hud.press(review.bounds.x + 44, review.bounds.y + 22);
+    hud.motion(30, 540);
+    hud.release(30, 540);
+    assert_eq!(hud.active_trusted(), Some(card));
+    assert_eq!(hud.render().unwrap().unwrap().layout.bounds, review.bounds);
+    assert!(!hud.panel_open());
+    assert!(events.next().now_or_never().is_none());
+    assert!(actions.next().now_or_never().is_none());
+    hud.click(allow.x + 10, allow.y + 10);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::AgentPermissionDecided {
+            presentation_id: 9,
+            decision: AgentPermissionDecision::AllowOnce {
+                option_id: "once".into()
+            },
+        }
+    );
+}
+
+#[tokio::test]
 async fn live_pill_reflows_in_place_and_body_opens_without_editing() {
     use deskdive::i18n::Locale;
     use futures::{FutureExt, StreamExt};
@@ -1613,4 +1803,54 @@ async fn standalone_pill_keeps_the_sheet_during_an_ordinary_refresh() {
     );
     hud.toggle_quick_panel();
     assert!(hud.panel_targets().is_empty());
+}
+
+#[tokio::test]
+async fn paused_hud_uses_the_review_reason_in_each_locale_and_clears_on_resume() {
+    let overlay = FakeOverlay::new();
+    let mut scene = companion_scene(PillState::Paused);
+    scene.bounds.width = 1400;
+    for &locale in &Locale::ALL {
+        overlay.set_locale(locale);
+        overlay
+            .present_hud(scene.clone(), HudContext::default())
+            .await
+            .unwrap();
+        let plain = overlay.render().unwrap().unwrap();
+        let reason = PauseCause::Review(ReviewRejection::TargetChanged);
+        overlay
+            .present_hud(
+                scene.clone(),
+                HudContext {
+                    pause_cause: Some(reason),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let paused = overlay.render().unwrap().unwrap();
+        assert_ne!(plain.pill.data(), paused.pill.data());
+        assert!(paused.layout.stop.is_some() && paused.layout.resume.is_some());
+        let mut ready = scene.clone();
+        ready.pill = PillState::Ready;
+        overlay
+            .present_hud(
+                ready.clone(),
+                HudContext {
+                    pause_cause: Some(reason),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let resumed = overlay.render().unwrap().unwrap();
+        overlay
+            .present_hud(ready, HudContext::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed.pill.data(),
+            overlay.render().unwrap().unwrap().pill.data()
+        );
+    }
 }

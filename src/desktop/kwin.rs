@@ -664,6 +664,50 @@ pub(crate) struct LogicalOutput {
     pub scale: f64,
 }
 
+impl LogicalOutput {
+    /// wl_output modes are untransformed. xdg-output sizes already include
+    /// the transform and are rounded to whole compositor units.
+    pub(crate) fn from_mode(
+        name: String,
+        (x, y): (i32, i32),
+        size: Option<(u32, u32)>,
+        mode: Option<(u32, u32)>,
+        quarter_turn: bool,
+        integer_scale: u32,
+    ) -> Result<Self, DesktopError> {
+        let scale = integer_scale.max(1);
+        let native = match mode {
+            Some((w, h)) if quarter_turn => (h, w),
+            Some(mode) => mode,
+            None => {
+                let (w, h) = size.unwrap_or_default();
+                (w.saturating_mul(scale), h.saturating_mul(scale))
+            }
+        };
+        let (width, height) = size.unwrap_or_else(|| {
+            let logical = |pixels| (f64::from(pixels) / f64::from(scale)).round() as u32;
+            (logical(native.0), logical(native.1))
+        });
+        let logical = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let scale = logical.output_scale(native).ok_or_else(|| {
+            unavailable(format!(
+                "Wayland output {name} has inconsistent logical and native geometry"
+            ))
+        })?;
+        Ok(Self {
+            name,
+            logical,
+            native,
+            scale,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DiscoveryOutput {
     global_name: u32,
@@ -997,41 +1041,14 @@ fn logical_outputs(outputs: &[DiscoveryOutput]) -> Result<Vec<LogicalOutput>, De
         let Some((width, height)) = output.size.filter(|(w, h)| *w > 0 && *h > 0) else {
             continue;
         };
-        let (native_width, native_height) = match output.mode {
-            Some((w, h)) if output.quarter_turn => (h.max(0) as u32, w.max(0) as u32),
-            Some((w, h)) => (w.max(0) as u32, h.max(0) as u32),
-            None => {
-                let scale = f64::from(output.integer_scale.max(1));
-                (
-                    (f64::from(width) * scale).round() as u32,
-                    (f64::from(height) * scale).round() as u32,
-                )
-            }
-        };
-        if native_width == 0 || native_height == 0 {
-            return Err(unavailable(format!(
-                "KWin output {name} reports an invalid native size {native_width}x{native_height}"
-            )));
-        }
-        let sx = f64::from(native_width) / f64::from(width);
-        let sy = f64::from(native_height) / f64::from(height);
-        let scale = (sx + sy) / 2.0;
-        if !scale.is_finite() || scale <= 0.0 || (sx - sy).abs() > 0.1 {
-            return Err(unavailable(format!(
-                "KWin output {name} has inconsistent logical and native geometry"
-            )));
-        }
-        live.push(LogicalOutput {
-            name: name.clone(),
-            logical: Rect {
-                x,
-                y,
-                width: width as u32,
-                height: height as u32,
-            },
-            native: (native_width, native_height),
-            scale,
-        });
+        live.push(LogicalOutput::from_mode(
+            name.clone(),
+            (x, y),
+            Some((width as u32, height as u32)),
+            output.mode.map(|(w, h)| (w.max(0) as u32, h.max(0) as u32)),
+            output.quarter_turn,
+            output.integer_scale.max(1) as u32,
+        )?);
     }
     if live.is_empty() {
         return Err(unavailable(
@@ -1430,6 +1447,11 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].native, (1080, 1920));
         assert_eq!(live[0].scale, 1.5);
+        attached[0].mode = Some((2560, 1440));
+        attached[0].size = Some((1200, 2133));
+        let rotated = logical_outputs(&attached).unwrap();
+        assert_eq!(rotated[0].native, (1440, 2560));
+        assert_eq!(rotated[0].scale, 1.2);
         assert!(logical_outputs(&[]).is_err());
     }
 

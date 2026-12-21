@@ -716,6 +716,22 @@ impl Console {
     }
     pub fn receive(&mut self, request: &IpcRequest, result: io::Result<IpcResponse>) {
         match request {
+            IpcRequest::Status | IpcRequest::StatusCurrent => {
+                if let Ok(IpcResponse::Status(data)) = &result
+                    && self
+                        .status
+                        .as_ref()
+                        .is_some_and(|old| old.instance == data.instance)
+                    && data.settings.revision < self.settings.revision
+                {
+                    return;
+                }
+                // A still notice belongs to one snapshot. Never carry a previous
+                // review or save result into the next status or a disconnected view.
+                if self.notice.is_some_and(|k| STILL_NOTICES.contains(&k)) {
+                    self.notice = None;
+                }
+            }
             IpcRequest::UplinkList => {
                 if self.connection != Connection::Connected
                     || self.status.as_ref().is_none_or(|s| s.active_jobs == 0)
@@ -805,7 +821,7 @@ impl Console {
         }
         let status = matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent);
         let failure = match result {
-            Ok(IpcResponse::Status(mut data)) if status => {
+            Ok(IpcResponse::Status(data)) if status => {
                 if data.active_jobs == 0
                     || self
                         .status
@@ -830,13 +846,8 @@ impl Console {
                 {
                     self.notice = None;
                 }
-                if self
-                    .status
-                    .as_ref()
-                    .is_some_and(|old| old.instance == data.instance)
-                    && data.settings.revision < self.settings.revision
-                {
-                    data.settings = self.settings.clone()
+                if let Some(notice) = data.still_export {
+                    self.notice = Some(notice.message_key());
                 }
                 self.settings = data.settings.clone();
                 self.status = Some(data);

@@ -81,6 +81,11 @@ Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
 https://github.com/z-galaxy/zocket
 Unix socket file descriptor and credential passing dependency of zbus. MIT.
 
+hyper-util 0.1.22
+Copyright (c) 2023-2025 Sean McArthur
+https://github.com/hyperium/hyper-util
+HTTP and proxy utilities. MIT.
+
 wlr-layer-shell-unstable-v1 (wlr-protocols)
 Copyright (c) 2017 Drew DeVault
 https://gitlab.freedesktop.org/wlroots/wlr-protocols
@@ -117,3 +122,4 @@ THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt
 THIRD_PARTY_LICENSES/wlr-protocols-MIT.txt
 THIRD_PARTY_LICENSES/zbus-MIT.txt
 THIRD_PARTY_LICENSES/zocket-MIT.txt
+THIRD_PARTY_LICENSES/hyper-util-MIT.txt

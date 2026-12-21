@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod models;
 pub mod overlay;
 pub mod recording;
+pub mod screenshots;
 #[cfg(target_os = "linux")]
 pub mod session;
 pub mod telemetry;

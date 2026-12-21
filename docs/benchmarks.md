@@ -1,6 +1,6 @@
 # Benchmarks and Verified Platform Boundaries
 
-All measurements below come from real builds and isolated verification runs completed for `v0.4.0` and `v0.4.1` in December 2026. Known limitations and unverified paths are listed directly alongside passing numbers.
+All measurements below come from real builds and isolated verification runs completed for `v0.4.0` and `v0.4.1` in December 2026 (`v0.4.2` release sizes and refreshed platform checks are tracked separately per release). Known limitations and unverified paths are listed directly alongside passing numbers.
 
 ## Release binary sizes (`v0.4.1`, fat-LTO stripped)
 
@@ -23,7 +23,7 @@ All measurements below come from real builds and isolated verification runs comp
 | `omlab/VLX-Decide-1.0-2B` (`engine/vlx`) | RTX 4090 (`5,700 MiB` VRAM) | **403.71 ms p50** (`12/12` verdict checks) |
 | `deepseek-chat` (fast / low reasoning) | API session (`n = 5`) | **1,358.83 ms p50** / **1,489.22 ms p50** TTFT |
 | `models/gemini-4-live` | Live bidirectional WebSocket | Text setup `1,622.71 ms`, first audio `2,426.12 ms` |
-| TUI PTY matrix | 6 locales x 4 views x 3 sizes (`120x32`, `80x24`, `60x24`) | **72/72** distinct renders |
+| TUI PTY matrix (`v0.4.0` baseline; `v0.4.2` expands to 8 locales / 480 renders) | 6 locales x 4 views x 3 sizes (`120x32`, `80x24`, `60x24`) | **72/72** distinct renders |
 | Qwen DashScope typed turn fix | Real Chrome target via local protocol peer | **1.146 s** (`SAVE: 0 -> 1`) |
 
 ## Linux Native Wayland (compiled into Linux releases via `--features wayland`)
@@ -47,6 +47,7 @@ All measurements below come from real builds and isolated verification runs comp
   - `motor`: **5.57 ms p50** (max `8.19 ms`)
 - **Calm `300 ms` pre-click guard**: `2 px` pointer drift still clicks; `3 px` drift cancels cleanly (`Err(Cancelled)`).
 - **Takeover latency during active 4K recording (`v0.4.1` Apple M4)**: `grant_motion` **3.33 ms p50** (max `10.76 ms`), `drag` **28.19 ms p50** (max `30.57 ms`).
+- **`v0.4.2` bare-metal Apple M4 (`macOS 27.0`, 4K 2x Retina)**: `1,337` workspace tests plus `4/4` native Aqua tests green, inline Pinyin/Japanese `NSTextInputClient` IME verified, dual-`-25212` `UnknownFocus` confirmation verified (forged separate-process `CGEventPost` click rejected), `5.01 to 10.99 ms` takeover relinquishment across drag/calm-move/wait cases (separate-process injected input under opt-in `interrupt_on_external_input`), VideoToolbox 4K recording with secure-input blackout (`-91.0 dB`), 5-group stability/stress runs (`20` restart cycles, `5` `kill -9` recoveries, `8` mid-action/Confirm interrupts, `5` consecutive recordings, `0` crash reports), and `11.21 MiB` stripped `aarch64-apple-darwin` build.
 
 ## Windows 10/11 (`1920x1080`, `96` and `144` DPI)
 
@@ -64,16 +65,17 @@ Suite covers addressability (16 text), risk escalation (12 text), frame verifica
 | `LiquidAI/d1-2B` | Conditional (`lfm1.0`) | `5,934 MiB` | **41/46** | `9.5 ms` | `111.3 ms` |
 | `StrandsAgents/strands-decider-E2B` | `Apache-2.0` | `9,950 MiB` | **40/46** | `48.7 ms` | `135.0 ms` |
 | `omlab/VLX-Decide-1.0-2B` | Conditional (`OmAI v1.0`) | `5,150 MiB` | **38/46** | `36.6 ms` | `171.7 ms` |
-| OpenCode SystemOne hosted text routes | Hosted | Off GPU | **28/28 text** | `368–386 ms` warm | **Rejected image payloads** (text-only) |
+| OpenCode SystemOne hosted text routes | Hosted | Off GPU | **28/28 text** | `368-386 ms` warm | **Rejected image payloads** (text-only) |
 
 ## Uncovered environments and community feedback
 
 Four operating systems and multiple compositors exceed what a small set of test machines covers. Current gaps include:
 
-- Wayland compositors that do not expose physical input origin (`Confirm` and ACP cards return `Unavailable`).
+- Wayland native input actuation and trusted confirmation cards (Wayland remains capture-only without verified hardware input provenance).
+- Windows effective `WDA_EXCLUDEFROMCAPTURE` positive readback (Win10 LTSC KVM returned `0`, verifying only the full-HUD hiding fallback) and simultaneous mixed-DPI multi-monitor setups.
+- Multi-display spanning Retina `ScreenCaptureKit` layouts and native Intel (`x86_64`) macOS hardware runs (Intel binaries are built in GitHub Release CI).
 - GNOME lacking `wlr-layer-shell`, and Hyprland testing on physical GPUs.
-- Windows simultaneous mixed-DPI multi-monitor setups and multi-channel laptop microphones.
-- Hosted SystemOne endpoints rejecting image payloads in tested wire formats.
+- Multi-channel laptop microphones and hosted SystemOne endpoints rejecting image payloads in tested wire formats.
 - Physical USB HID latency measurements on macOS and Windows (automated suites used injected OS events where noted).
 
 Issues and PRs with `deskdive doctor --json` output are welcome to help cover these cases in upcoming `v0.4.x` releases.

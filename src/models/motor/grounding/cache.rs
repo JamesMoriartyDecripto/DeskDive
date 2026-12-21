@@ -1,14 +1,16 @@
 //! Cache keys exclude the observation ID. A hit belongs to the caller's current frame.
 
+use image::RgbaImage;
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::desktop::{NormPoint, Rect};
+use crate::desktop::{NormPoint, Observation, Rect};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroundingCacheKey {
     pub digest: u64,
     pub query: String,
     pub bounds: Rect,
+    geometry: Vec<u8>,
 }
 
 impl GroundingCacheKey {
@@ -17,6 +19,28 @@ impl GroundingCacheKey {
             digest: xxh3_64(viewport),
             query: normalized_query.to_owned(),
             bounds,
+            geometry: Vec::new(),
+        }
+    }
+
+    pub(super) fn for_view(
+        obs: &Observation,
+        roi: Rect,
+        viewport: &RgbaImage,
+        query: &str,
+    ) -> Self {
+        // Compare metadata exactly, including the shape of both rasters and the unclipped window.
+        let geometry = rmp_serde::to_vec_named(&(
+            obs.bounds,
+            obs.frame.dimensions(),
+            viewport.dimensions(),
+            &obs.active_window,
+            &obs.monitors,
+        ))
+        .expect("observation geometry is serializable");
+        Self {
+            geometry,
+            ..Self::new(viewport.as_raw(), query, roi)
         }
     }
 }

@@ -1,8 +1,13 @@
 use crossterm::event::KeyCode::{self, Backspace, Char, Down, End, Enter, Esc, Home, Up};
 use deskdive::{
     config::{AppConfig, EnvFileStore, PROVIDER_KINDS, QwenRegion, RoleRoute},
-    control::{ActionPacing, ControlStatus, ExecutionMode, SessionState},
-    daemon::{DaemonIpc, DaemonStatus, InstanceMetadata, IpcRequest, IpcResponse, RuntimeSettings},
+    control::{
+        ActionPacing, ControlStatus, ExecutionMode, PauseCause, ReviewRejection, SessionState,
+    },
+    daemon::{
+        DaemonIpc, DaemonStatus, InstanceMetadata, IpcRequest, IpcRequest::StatusCurrent,
+        IpcResponse, IpcResponse::Status, RuntimeSettings,
+    },
     desktop::FakeDesktop,
     i18n::{I18nCatalog, Locale, MsgKey},
     overlay::{FakeOverlay, HudOptions, OverlayShape, PillState},
@@ -94,7 +99,11 @@ fn draw(app: &Console, w: u16, h: u16) -> String {
         assert!(!rendered.contains(banned), "{rendered}")
     }
     if app.display.ascii {
-        assert!(rendered.is_ascii())
+        assert!(
+            rendered
+                .lines()
+                .all(|line| line.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+        )
     }
     rendered
 }
@@ -154,6 +163,7 @@ fn history_record(id: uuid::Uuid, ms: u64) -> HistoryRecord {
 }
 fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale) {
     let status = DaemonStatus {
+        still_export: None,
         session: ControlStatus {
             state: SessionState::Ready,
             session_id: String::new(),
@@ -164,6 +174,7 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
             review_id: None,
             execution_epoch: Default::default(),
             grant_owner: None,
+            pause_cause: None,
         },
         grant_owner: None,
         settings: RuntimeSettings {
@@ -183,11 +194,12 @@ fn connected(app: &mut Console, nonce: uuid::Uuid, revision: u64, locale: Locale
         recording: Default::default(),
         voice_device: Default::default(),
     };
-    app.receive(&IpcRequest::Status, Ok(IpcResponse::Status(status)))
+    app.receive(&StatusCurrent, Ok(Status(status)))
 }
 #[test]
 fn terminal_matrix() {
     let mut counts = [0; 3];
+    let mut breakpoints = [0; 3];
     let (_dir, _path, mut app) =
         fixture("brain='studio'\n[providers.studio]\nkind='ollama'\nmodel='测试値'\n");
     app.history = vec![history_record(uuid::Uuid::new_v4(), 12345)];
@@ -207,11 +219,11 @@ fn terminal_matrix() {
                     c.text(k)
                 }
             };
-            for (tab, body) in Tab::ALL.into_iter().zip([
-                MsgKey::LiveStopped,
-                MsgKey::ModelsRoles,
-                MsgKey::ActivityVerified,
-                MsgKey::TabSettings,
+            for (tab, (body, key, hint)) in Tab::ALL.into_iter().zip([
+                (MsgKey::LiveStopped, "Tab", MsgKey::TuiNextView),
+                (MsgKey::ModelsRoles, "Enter", MsgKey::TuiDetails),
+                (MsgKey::ActivityVerified, "Enter", MsgKey::TuiDetails),
+                (MsgKey::TabSettings, "Enter", MsgKey::TuiSelect),
             ]) {
                 app.tab = tab;
                 for (w, h) in [(120, 32), (80, 24), (60, 24), (79, 24), (119, 24)] {
@@ -240,23 +252,236 @@ fn terminal_matrix() {
                             if locale == Locale::Ru && style != 2 {
                                 assert_eq!(t(title), ["Сеанс", "Модели", "Журнал", "Система"][i]);
                             }
+                            if locale == Locale::De {
+                                let expected = if style == 2 {
+                                    ["Live", "Modelle", "Aktivitaet", "System"][i]
+                                } else {
+                                    ["Live", "Modelle", "Aktivität", "System"][i]
+                                };
+                                assert_eq!(t(title), expected);
+                            }
                         }
                         let item = format!("{} {}", i + 1, t(title));
                         assert!(header.contains(&item), "{text}");
-                        if i == tab as usize {
-                            assert!(header.contains(&format!("[{item}]")), "{text}")
+                        assert_eq!(
+                            header.contains(&format!("[{item}]")),
+                            i == tab as usize,
+                            "{text}"
+                        );
+                    }
+                    let footer = lines.next_back().unwrap().trim();
+                    assert!(footer.starts_with(&format!("{key} {}", t(hint))), "{text}");
+                    let rows = lines.collect::<Vec<_>>();
+                    assert!(rows.iter().any(|line| line.contains(t(body))), "{text}");
+                    match tab {
+                        Tab::Live => {
+                            assert!(
+                                text.contains(&format!("[s] {}", t(MsgKey::LiveStart))),
+                                "{text}"
+                            );
+                            assert!(text.contains(t(MsgKey::RecUnavailable)), "{text}");
+                        }
+                        Tab::Models => {
+                            assert!(rows[1].contains("> studio"), "{text}");
+                            assert!(
+                                rows[1..=2]
+                                    .iter()
+                                    .any(|line| line.contains(t(MsgKey::ModelsKeyless))),
+                                "{text}"
+                            );
+                            // Detail starts at column 35 or 45. Below 80 only the list fits.
+                            let start = rows[0]
+                                .split_once("studio")
+                                .map(|(left, _)| left.width() + 1);
+                            let detail = match w {
+                                60 | 79 => None,
+                                80 => Some(35),
+                                _ => Some(45),
+                            };
+                            assert_eq!(start, detail, "{w}x{h}\n{text}");
+                        }
+                        Tab::Activity => {
+                            assert!(text.contains("> 00:00:12"), "{text}");
+                            assert!(
+                                text.contains(&t(MsgKey::ActivitySteps).replace("{count}", "1")),
+                                "{text}"
+                            );
+                            assert!(text.contains("12 ms"), "{text}");
+                        }
+                        Tab::System => {
+                            let language = if app.display.ascii {
+                                locale.ascii_name()
+                            } else {
+                                locale.native_name()
+                            };
+                            assert!(
+                                rows[2].contains(&format!("> l   {}", t(MsgKey::PanelLanguage))),
+                                "{text}"
+                            );
+                            assert!(rows[2].trim_end().ends_with(language), "{text}");
                         }
                     }
-                    assert!(text.contains(t(body)), "{text}");
-                    assert!(!lines.next_back().unwrap().trim().is_empty());
-                    if !matches!(w, 79 | 119) {
+                    if matches!(w, 79 | 119) {
+                        breakpoints[style] += 1
+                    } else {
                         *count += 1
                     }
                 }
             }
         }
     }
-    assert_eq!(counts, [84; 3]);
+    assert_eq!(counts, [96; 3]);
+    assert_eq!(breakpoints, [64; 3]);
+    assert_eq!(
+        counts.iter().sum::<usize>() + breakpoints.iter().sum::<usize>(),
+        480
+    );
+}
+
+#[test]
+fn german_models_keeps_the_api_key_status_inline_in_wide_panes() {
+    let (_dir, _path, mut app) = fixture(
+        "[providers.shared]\nkind='openai-compat'\nendpoint='http://127.0.0.1:18999/v1'\napi_key_env='DESKDIVE_TUI_SUITE_MISSING'\n",
+    );
+    app.settings.locale = Locale::De;
+    app.tab = Tab::Models;
+    for (w, h) in [(120, 32), (119, 24)] {
+        let text = draw(&app, w, h);
+        assert!(text.contains("API-Schlüssel   Fehlt"), "{w}x{h}\n{text}");
+    }
+    assert!(draw(&app, 80, 24).contains("Endpunkt     http://"));
+    keys(&mut app, &[Enter]);
+    assert!(draw(&app, 60, 24).contains("Endpunkt     http://"));
+}
+
+#[test]
+fn live_pause_reasons_follow_the_current_session_only() {
+    use MsgKey::*;
+    use ReviewRejection::*;
+
+    let (_dir, _path, mut app) = fixture("");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::De);
+    let mut data = app.status.clone().unwrap();
+    data.session.state = SessionState::Paused;
+    data.session.session_id = "private-session".into();
+    let reasons = [
+        (PauseCause::PhysicalTakeover, PausePhysicalInput),
+        (PauseCause::ExternalInput, PauseExternalInput),
+        (PauseCause::MonitorLost, PauseMonitorLost),
+        (PauseCause::NoProgress, PauseNoProgress),
+        (PauseCause::Review(FocusChanged), ReviewFocusChanged),
+        (PauseCause::Review(DisplayChanged), ReviewDisplayChanged),
+        (PauseCause::Review(TargetChanged), ReviewTargetChanged),
+        (
+            PauseCause::Review(EvidenceUnavailable),
+            ReviewEvidenceUnavailable,
+        ),
+        (PauseCause::Review(Expired), ReviewExpired),
+        (PauseCause::Review(Withdrawn), ReviewWithdrawn),
+        (PauseCause::Review(AuthorityLost), ReviewAuthorityLost),
+        (PauseCause::Review(EntryBlocked), ReviewEntryBlocked),
+    ];
+    let de = I18nCatalog::new(Locale::De);
+    for ascii in [false, true] {
+        app.display.ascii = ascii;
+        let t = |k| if ascii { de.ascii_text(k) } else { de.text(k) };
+        let mut stop_row = None;
+        for (cause, key) in reasons {
+            data.session.pause_cause = Some(cause);
+            app.receive(&StatusCurrent, Ok(Status(data.clone())));
+            let text = draw(&app, 79, 24);
+            assert!(text.lines().any(|line| line.trim() == t(key)), "{text}");
+            assert!(text.contains(t(StatusPaused)));
+            assert!(text.contains(&format!("[x] {}", t(BtnStop))));
+            assert!(!text.contains("private-session"));
+            let compact = draw(&app, 60, 24);
+            let row = compact
+                .lines()
+                .position(|line| line.contains("[x]"))
+                .unwrap();
+            assert_eq!(row, *stop_row.get_or_insert(row), "{compact}");
+            assert!(
+                compact.contains(&format!("|| {}", t(StatusPaused))),
+                "{compact}"
+            );
+            assert_eq!(app.handle(Char('x')), Action::Request(IpcRequest::Stop));
+        }
+        for cause in [Some(PauseCause::Operator), None] {
+            data.session.pause_cause = cause;
+            app.receive(&StatusCurrent, Ok(Status(data.clone())));
+            let text = draw(&app, 60, 24);
+            assert_eq!(text.matches(t(StatusPaused)).count(), 1);
+            assert!(!text.contains(t(ReviewEntryBlocked)));
+            assert_eq!(app.handle(Char('r')), Action::Request(IpcRequest::Resume));
+        }
+    }
+    data.session.state = SessionState::Ready;
+    data.session.pause_cause = Some(PauseCause::Review(Expired));
+    data.settings.revision += 1;
+    app.receive(&StatusCurrent, Ok(Status(data.clone())));
+    data.settings.revision -= 1;
+    data.session.state = SessionState::Paused;
+    app.receive(&StatusCurrent, Ok(Status(data)));
+    let ready = draw(&app, 60, 24);
+    assert!(ready.contains(de.ascii_text(StatusReady)));
+    assert!(!ready.contains(de.ascii_text(ReviewExpired)));
+    assert_eq!(app.handle(Char('r')), Action::None);
+}
+
+#[test]
+fn still_notices_are_passive_localized_and_end_with_the_snapshot() {
+    use MsgKey::*;
+    use deskdive::control::StillExportNotice as Notice;
+    let (_dir, _path, mut app) = fixture("[screenshots]\ndir='private-stills'\n");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::De);
+    let mut data = app.status.clone().unwrap();
+    data.recording.state = RecordingState::ProtectedPaused;
+    data.recording.elapsed_secs = Some(84);
+    let de = I18nCatalog::new(Locale::De);
+    for (state, notice, key) in [
+        (
+            SessionState::Reviewing,
+            Notice::Reviewing,
+            ReviewStillExport,
+        ),
+        (SessionState::Running, Notice::Saving, StillExportSaving),
+        (SessionState::Ready, Notice::Saved, StillExportSaved),
+        (SessionState::Ready, Notice::Failed, StillExportFailed),
+        (
+            SessionState::Ready,
+            Notice::Unavailable,
+            StillExportUnavailable,
+        ),
+    ] {
+        data.session.state = state;
+        app.receive(&StatusCurrent, Ok(Status(data.clone())));
+        // A session state alone carries no evidence of a still request or its outcome.
+        app.display.ascii = false;
+        assert!(!draw(&app, 79, 24).contains(de.text(key)));
+        data.still_export = Some(notice);
+        app.receive(&StatusCurrent, Ok(Status(data.clone())));
+        assert_eq!(app.notice, Some(key));
+        data.still_export = None;
+        for ascii in [false, true] {
+            app.display.ascii = ascii;
+            let t = |k| if ascii { de.ascii_text(k) } else { de.text(k) };
+            let compact = draw(&app, 60, 24);
+            let text = compact.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(text.matches(t(key)).count(), 1, "{text}");
+            assert_eq!(text.contains(t(StillExportSaved)), key == StillExportSaved);
+            assert!(!text.contains("private-stills"));
+            assert!(
+                text.contains(&t(RecActive).replace("{elapsed}", "01:24")),
+                "{text}"
+            );
+            assert!(text.contains(t(RecProtectedPaused)), "{text}");
+            assert!(text.contains(&format!("[x] {}", t(BtnStop))), "{text}");
+        }
+        app.receive(&StatusCurrent, Ok(Status(data.clone())));
+        assert!(!draw(&app, 79, 24).contains(de.ascii_text(key)));
+        assert_eq!(app.handle(Enter), Action::None);
+        assert_eq!(app.handle(Char('x')), Action::Request(IpcRequest::Stop));
+    }
 }
 
 #[test]
@@ -608,6 +833,10 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         let mut w = Wizard::new(dir.path());
         assert_eq!(w.locale, Locale::detect_system());
         w.locale = Locale::En;
+        if preset == Preset::Skip {
+            w.handle(End);
+            assert_eq!(w.locale, Locale::De);
+        }
         w.presets = vec![preset.clone()];
         w.handle(Enter);
         w.handle(Enter);
@@ -666,6 +895,7 @@ fn wizard_presets_and_custom_round_trip_without_secrets() {
         assert_eq!(w.handle(Enter), WizardAction::Save);
         let cfg = w.save(&path, &env).unwrap();
         assert_eq!(cfg, AppConfig::from_file(&path).unwrap());
+        assert_eq!(cfg.ui.locale.as_deref(), Some(w.locale.tag()));
         assert!(cfg.ui.onboarding_completed);
         assert_eq!(cfg.control.pacing, ActionPacing::Calm);
         let raw = fs::read_to_string(&path).unwrap();
@@ -908,8 +1138,13 @@ fn status_refresh_keeps_the_draft_and_rebases_after_restart() {
     connected(&mut a, nonce, 10, Locale::Ja);
     connected(&mut a, nonce, 9, Locale::Es);
     assert_eq!(a.settings.locale, Locale::Ja);
+    connected(&mut a, nonce, 11, Locale::De);
+    assert_eq!(a.settings.locale, Locale::De);
     for w in [60, 120, 79, 119, 80, 60] {
-        assert!(draw(&a, w, 24).contains("台q2_"))
+        a.display.ascii = true;
+        assert!(draw(&a, w, 24).contains(r"\u{53F0}q2_"));
+        a.display.ascii = false;
+        assert!(draw(&a, w, 24).contains("台q2_"));
     }
     connected(&mut a, uuid::Uuid::new_v4(), 1, Locale::Ko);
     assert_eq!(a.settings.locale, Locale::Ko);
@@ -1021,19 +1256,24 @@ fn wizard_title_fits_60x24_across_all_locales() {
                 w.display.ascii = ascii;
                 let mut term = Terminal::new(TestBackend::new(60, 24)).unwrap();
                 term.draw(|f| w.render(f, "")).unwrap();
-                assert!(
-                    screen(&term).contains(title),
-                    "{locale:?} {step:?} truncated title"
-                );
+                let text = screen(&term);
+                assert!(text.contains(title), "{locale:?} {step:?} truncated title");
                 if ascii {
-                    assert!(screen(&term).is_ascii())
+                    assert!(
+                        text.lines()
+                            .all(|line| line.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+                    )
                 }
-                if step == Step::Language && locale == Locale::Ru {
-                    assert!(screen(&term).contains(if ascii {
-                        "Russian"
-                    } else {
-                        "Русский"
-                    }));
+                if step == Step::Language {
+                    let name = match (locale, ascii) {
+                        (Locale::Ru, true) => "Russian",
+                        (Locale::Ru, false) => "Русский",
+                        (Locale::De, true) => "German",
+                        (Locale::De, false) => "Deutsch",
+                        (_, true) => locale.ascii_name(),
+                        (_, false) => locale.native_name(),
+                    };
+                    assert!(text.contains(&format!("> {name}")), "{text}");
                 }
             }
         }

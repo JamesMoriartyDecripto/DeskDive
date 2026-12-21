@@ -12,9 +12,10 @@ pub(crate) mod openai_compat;
 pub(crate) mod qwen_omni_realtime;
 pub(crate) mod responses;
 pub(super) mod tools;
+pub(super) mod trace;
 pub(super) mod transport;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use super::{Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig};
 
@@ -49,15 +50,33 @@ pub enum MotorMode {
     Unspecified,
 }
 
+// Snapshot the owner's notice/provision check when opening the Brain. No path
+// or file capability crosses into provider code, including retained sockets.
+tokio::task_local! {
+    pub(crate) static STILL_EXPORT: bool;
+}
+
+pub(in crate::models) fn still_enabled() -> bool {
+    STILL_EXPORT.try_with(|enabled| *enabled).unwrap_or(false)
+}
+
 struct Disabled;
+
+// Share the stateless adapter so command admission can recognize it without
+// opening a stream. Text-only Brains can have the same media capabilities.
+static DISABLED: LazyLock<Arc<dyn Brain>> = LazyLock::new(|| Arc::new(Disabled));
+
+pub(crate) fn no_brain_selected() -> ModelError {
+    ModelError::Unavailable("No brain selected. Choose a profile with --config.".into())
+}
+
+pub(crate) fn is_disabled(brain: &Arc<dyn Brain>) -> bool {
+    Arc::ptr_eq(brain, &DISABLED)
+}
 
 impl Brain for Disabled {
     fn open(&self, _: Ctx, _: Input<BrainInput>) -> Output<BrainEvent> {
-        Box::pin(futures::stream::once(async {
-            Err(ModelError::Unavailable(
-                "No brain selected. Choose a profile with --config.".into(),
-            ))
-        }))
+        Box::pin(futures::stream::once(async { Err(no_brain_selected()) }))
     }
 }
 
@@ -74,6 +93,7 @@ pub(crate) fn build_with_motor(
 }
 
 pub use media::Vision;
+pub use trace::with_standalone_trace;
 
 pub(crate) fn gemini_http_operational() -> bool {
     gemini_http::OPERATIONAL
@@ -87,7 +107,7 @@ pub fn build_with_vision(
     vision: Vision,
 ) -> Result<Arc<dyn Brain>, ModelError> {
     if profile.adapter == "disabled" {
-        return Ok(Arc::new(Disabled));
+        return Ok(Arc::clone(&DISABLED));
     }
     if profile.adapter == "qwen-omni-realtime" {
         return qwen_omni_realtime::build(profile, api_key, motor);

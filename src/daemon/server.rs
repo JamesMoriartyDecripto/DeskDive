@@ -420,10 +420,11 @@ impl DaemonServer {
         self.sync_recording_settings().await;
         // A job releases its grant before unlocking the job slot.
         let job = self.0.job.lock().await;
-        let session = self.0.host.status().await?;
+        let (session, still_export) = self.control().client_status().await?;
         let grant_owner = session.grant_owner;
         Ok(DaemonStatus {
             session,
+            still_export,
             grant_owner,
             settings: self.0.settings.borrow().clone(),
             active_route: self.0.active_route.clone(),
@@ -523,8 +524,11 @@ impl DaemonServer {
         if text.trim().is_empty() {
             return Err(Failure::Invalid("empty_prompt"));
         }
-        let grant = self.acquire_grant(owner).await?;
         let control = self.control().clone();
+        if !control.can_route_prompt(origin, &text) {
+            return Err(Failure::Invalid("brain_disabled"));
+        }
+        let grant = self.acquire_grant(owner).await?;
         match control.status().await?.state {
             SessionState::Paused | SessionState::Terminated => {
                 return Err(Failure::Invalid("blocked"));
@@ -583,6 +587,23 @@ impl DaemonServer {
                         },
                     },
                 );
+            }
+            SubmitCapabilities => return Ok(IpcResponse::SubmitCapabilities { options: true }),
+            SubmitWithOptions {
+                envelope,
+                update,
+                owner,
+                options,
+            } => {
+                if options == crate::host::SubmitOptions::default() {
+                    return Err(Failure::Invalid("invalid_request"));
+                }
+                let reply = self
+                    .0
+                    .host
+                    .submit_with_options(owner, envelope, update, options)
+                    .await?;
+                return Ok(IpcResponse::SubmittedWithOptions(reply));
             }
             Submit {
                 envelope,

@@ -182,6 +182,9 @@ pub(super) struct Popover {
     offset: u32,
     hovered: Option<PanelTarget>,
     dragging: Option<(Scrollbar, i32)>,
+    // Local HUD presentation only. The tray shares QuickPanel, not this state.
+    pub pause_cause: Option<crate::control::PauseCause>,
+    pub sharing_annotations: bool,
     pub skin_notice: Option<MsgKey>,
     pub last_visible: HudStyle,
     cache: Option<cosmic_text::SwashCache>,
@@ -192,6 +195,10 @@ impl Popover {
         self.picker = None;
         self.offset = 0;
         self.hovered = None;
+        self.cancel_drag();
+    }
+
+    pub fn cancel_drag(&mut self) {
         self.dragging = None;
     }
 

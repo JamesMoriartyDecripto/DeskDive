@@ -9,7 +9,7 @@ use crate::{
         AppConfig, CredentialsStore, EnvFileStore, HudAnchor, HudStyle, MemoryProfileId,
         QwenRegion, SecretSource, SkinId,
     },
-    control::{ActionPacing, ExecutionMode, SessionState},
+    control::{ActionPacing, ExecutionMode, PauseCause, SessionState},
     daemon::{
         DaemonIpc, DaemonStatus, IpcRequest, IpcResponse, JobRef, RuntimeSettings,
         RuntimeSettingsPatch, UplinkCapabilities,
@@ -55,6 +55,13 @@ const PACING: [ActionPacing; 3] = [
     ActionPacing::Calm,
     ActionPacing::Standard,
     ActionPacing::Fast,
+];
+const STILL_NOTICES: [K; 5] = [
+    K::ReviewStillExport,
+    K::StillExportSaving,
+    K::StillExportSaved,
+    K::StillExportFailed,
+    K::StillExportUnavailable,
 ];
 fn mode_keys(m: ExecutionMode) -> (K, K) {
     match m {
@@ -134,8 +141,13 @@ impl Display {
     pub fn detect() -> Self {
         use std::env::{var, var_os};
         let term = var("TERM").unwrap_or_default();
-        let legacy =
-            cfg!(windows) && var_os("WT_SESSION").is_none() && var_os("TERM_PROGRAM").is_none();
+        // A code page or an unrecognized host does not establish glyph support.
+        let legacy = cfg!(windows)
+            && var_os("WT_SESSION").is_none_or(|s| s.is_empty())
+            && !matches!(
+                var("TERM_PROGRAM").as_deref(),
+                Ok("vscode" | "WezTerm" | "mintty")
+            );
         let ascii = legacy
             || matches!(term.as_str(), "dumb" | "ascii")
             || ["LC_ALL", "LC_CTYPE", "LANG"]
@@ -189,6 +201,14 @@ impl Ui {
     }
     fn plain(self) -> bool {
         self.display.ascii || self.display.no_color
+    }
+    fn one_line(self, value: &str, width: usize) -> String {
+        if value.width() <= width {
+            return value.into();
+        }
+        let end = prefix(if self.plain() { "..." } else { "…" }, width);
+        let visible = prefix(value, width.saturating_sub(end.width()));
+        format!("{visible}{end}")
     }
     fn safe(self, raw: &str) -> String {
         let mut text = String::new();
@@ -390,7 +410,7 @@ impl Rows {
         secret: bool,
         ui: Ui,
     ) {
-        let mut inset = 13;
+        let mut inset = if self.width >= 60 { 16 } else { 13 };
         if label.width() >= inset || self.width <= inset + 3 {
             self.item(selected, label);
             inset = 0;
@@ -460,6 +480,7 @@ const EDIT_KEYS: [Hint; 3] = [
 ];
 struct Page {
     ui: Ui,
+    columns: u16,
     width: usize,
     body: Rows,
     detail: Option<Rows>,
@@ -467,10 +488,11 @@ struct Page {
     notice: String,
 }
 impl Page {
-    fn new(ui: Ui, width: u16) -> Self {
-        let width = usize::from(width.saturating_sub(margin(width) * 2));
+    fn new(ui: Ui, columns: u16) -> Self {
+        let width = usize::from(columns.saturating_sub(margin(columns) * 2));
         Self {
             ui,
+            columns,
             width,
             body: Rows::new(width),
             detail: None,
@@ -479,11 +501,13 @@ impl Page {
         }
     }
     fn split(&mut self) {
-        if self.width >= 76 {
-            let list = if self.width >= 108 { 38 } else { 28 };
-            self.body.width = list;
-            self.detail = Some(Rows::new(self.width - list - 4));
-        }
+        let list = match self.columns {
+            ..80 => return,
+            80..112 => 28,
+            _ => 38,
+        };
+        self.body.width = list;
+        self.detail = Some(Rows::new(self.width - list - 4));
     }
     fn menu(&mut self, title: K, choices: impl IntoIterator<Item = String>, selected: usize) {
         self.body.heading(self.ui.text(title));
@@ -510,7 +534,12 @@ impl Page {
                 keys.push_str(&entry)
             }
         }
-        let notes = wrap(&self.notice, self.width);
+        let notes = self
+            .notice
+            .split('\n')
+            .flat_map(|line| wrap(line, self.width))
+            .map(Line::from)
+            .collect::<Vec<_>>();
         let footer = area.height.saturating_sub(1);
         let y = footer.saturating_sub(notes.len() as u16);
         let h = y.saturating_sub(3);
@@ -522,10 +551,7 @@ impl Page {
             r.x += w - r.width;
             detail.draw(frame, r, &Cell::default(), normal);
         }
-        frame.render_widget(
-            Paragraph::new(notes.into_iter().map(Line::from).collect::<Vec<_>>()).style(quiet),
-            rect(y, w, footer - y),
-        );
+        frame.render_widget(Paragraph::new(notes).style(quiet), rect(y, w, footer - y));
         frame.render_widget(Paragraph::new(keys).style(quiet), rect(footer, w, 1));
     }
 }
@@ -646,13 +672,7 @@ impl UplinkJob {
             let value = ui.safe(self.latest.as_deref().unwrap_or("..."));
             let label = ui.text(K::UplinkProgress);
             let room = body.width.saturating_sub(label.width() + 2);
-            let end = if value.width() > room {
-                if ui.plain() { "..." } else { "…" }
-            } else {
-                ""
-            };
-            let visible = prefix(&value, room.saturating_sub(end.width()));
-            body.push(format!("{label}  {visible}{end}"));
+            body.push(format!("{label}  {}", ui.one_line(&value, room)));
         }
         if let Some(draft) = &self.draft {
             body.field(true, ui.text(K::UplinkSteer), "", Some(draft), false, ui);
@@ -751,18 +771,12 @@ impl Console {
     fn header(&self, width: u16) -> Line<'static> {
         let ui = self.ui();
         let mut line = Line::default();
-        let mut names =
-            [K::TabLive, K::TabModels, K::TabActivity, K::TabSystem].map(|k| ui.text(k));
+        let titles = |compact| Tab::ALL.map(|tab| ui.text(tab.title_key(compact)));
+        let mut names = titles(width < 80);
         let available = usize::from(width.saturating_sub(margin(width) * 2));
         let total = |names: [&str; 4]| names.iter().map(|s| s.width() + 4).sum::<usize>();
-        if total(names) > available || width < 80 {
-            names = [
-                K::TabLiveCompact,
-                K::TabModelsCompact,
-                K::TabActivityCompact,
-                K::TabSystemCompact,
-            ]
-            .map(|k| ui.text(k));
+        if width >= 80 && total(names) > available {
+            names = titles(true);
         }
         let gap = if width >= 112 { "  " } else { "" };
         if total(names) + 12 + gap.len() * 3 <= available && width >= 80 {
@@ -811,7 +825,14 @@ impl Console {
             Tab::System => self.system(&mut page, base),
         };
         if let Some(message) = self.notice {
-            page.notice = page.ui.text(message).into()
+            // A still result must not hide a simultaneous recording warning.
+            if self.tab == Tab::Live && STILL_NOTICES.contains(&message) && !page.notice.is_empty()
+            {
+                page.notice.push('\n');
+            } else {
+                page.notice.clear();
+            }
+            page.notice.push_str(page.ui.text(message));
         }
         if self.uplink.as_ref().is_some_and(|job| job.draft.is_some()) {
             page.hints = EDIT_KEYS.to_vec();
@@ -842,7 +863,25 @@ impl Console {
             && let Some(status) = &self.status
         {
             let paused = status.session.state == SessionState::Paused;
-            body.heading(t(state_key(status.session.state)));
+            if paused {
+                let mut style = Style::default().bold();
+                if !ui.plain() && matches!(ui.display.palette, Palette::Dark) {
+                    style = style.fg(Color::Rgb(255, 211, 148));
+                }
+                let label = if t(K::StatusPaused).width() + 3 <= body.width {
+                    t(K::StatusPaused)
+                } else {
+                    t(K::StatusPausedShort)
+                };
+                body.lines.push(Line::styled(format!("|| {label}"), style));
+                if let Some(cause) = status.session.pause_cause
+                    && cause != PauseCause::Operator
+                {
+                    body.push(ui.one_line(t(cause.message_key()), body.width));
+                }
+            } else {
+                body.heading(t(state_key(status.session.state)));
+            }
             let mut jobs = t(K::PanelJobs).replace("{count}", &status.active_jobs.to_string());
             if let Some(job) = &self.uplink {
                 jobs.push_str("   ");

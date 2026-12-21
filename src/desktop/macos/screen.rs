@@ -389,7 +389,8 @@ fn focused_pid() -> Option<i32> {
         }
         let system = OwnedCF(system);
         AXUIElementSetMessagingTimeout(system.0, 0.15);
-        let app = system.attribute(c"AXFocusedApplication").ok()??;
+        let (status, value) = system.copy_attribute(c"AXFocusedApplication").ok()?;
+        let app = protected::ax_focused_application(status, value).ok()?;
         if CFGetTypeID(app.0) != AXUIElementGetTypeID() {
             return None;
         }

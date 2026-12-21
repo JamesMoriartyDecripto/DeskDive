@@ -119,6 +119,9 @@ impl SubmissionOutcome {
                 label: preview.and_then(|p| p.label),
             }),
             ResultMsg::Block(outcome) => Self::Block(outcome),
+            ResultMsg::StillExported { .. } => Self::Rejected(Rejection::Invalid(
+                crate::control::STILL_EXPORT_UNAVAILABLE.into(),
+            )),
             ResultMsg::Failed(reason) => Self::Rejected(Rejection::Failed(reason)),
             ResultMsg::Nack {
                 reason,
@@ -139,6 +142,69 @@ impl SubmissionOutcome {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostAction {
+    #[default]
+    Automatic,
+    ClientManaged,
+}
+
+impl SubmitOptions {
+    pub(crate) fn validate(
+        self,
+        owner: Option<GrantOwner>,
+        update: &Update,
+    ) -> Result<(), HostError> {
+        use crate::{control::Action, models::Target};
+        if self == Self::default()
+            || owner == Some(GrantOwner::Mcp)
+                && matches!(
+                    update,
+                    Update::Ready(
+                        Action::Move {
+                            target: Target::Point(_)
+                        } | Action::Click {
+                            target: Target::Point(_),
+                            ..
+                        } | Action::Scroll {
+                            target: Target::Point(_),
+                            ..
+                        }
+                    )
+                )
+        {
+            return Ok(());
+        }
+        Err(HostError::Invalid(
+            "Submission options require an MCP point move, click or scroll".into(),
+        ))
+    }
+}
+
+impl PostAction {
+    fn is_automatic(&self) -> bool {
+        *self == Self::Automatic
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubmitOptions {
+    #[serde(skip_serializing_if = "PostAction::is_automatic")]
+    pub post_action: PostAction,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub return_observation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitReply {
+    pub outcome: SubmissionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<HostObservation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,6 +290,25 @@ pub trait Host: Send + Sync {
         envelope: Envelope,
         update: Update,
     ) -> BoxFuture<'_, Result<SubmissionOutcome, HostError>>;
+    fn submit_with_options(
+        &self,
+        owner: Option<GrantOwner>,
+        envelope: Envelope,
+        update: Update,
+        options: SubmitOptions,
+    ) -> BoxFuture<'_, Result<SubmitReply, HostError>> {
+        Box::pin(async move {
+            if options != SubmitOptions::default() {
+                return Err(HostError::Unavailable(
+                    "Submission options unsupported".into(),
+                ));
+            }
+            Ok(SubmitReply {
+                outcome: self.submit(owner, envelope, update).await?,
+                observation: None,
+            })
+        })
+    }
     fn pause(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn resume(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn stop(&self) -> BoxFuture<'_, Result<(), HostError>>;

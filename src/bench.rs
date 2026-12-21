@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use thiserror::Error;
 
 use crate::control::{Action, Envelope, GrantOwner, SessionState, Update};
-use crate::desktop::{CaptureRequest, DesktopBackend, DesktopError, NormPoint, Observation};
+use crate::desktop::{CaptureRequest, DesktopBackend, DesktopError, NormPoint, Observation, Rect};
 use crate::host::{Assessment, Host, HostError, IpcHost, LocalHost, SubmissionOutcome};
 use crate::models::{
     Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelError, Motor, MotorEvent,
@@ -344,9 +344,9 @@ impl BenchOptions<'_> {
     }
 }
 
-fn pixel_error(frame: &Observation, actual: NormPoint, expected: NormPoint) -> f64 {
-    let dx = (actual.x - expected.x) * f64::from(frame.bounds.width.saturating_sub(1));
-    let dy = (actual.y - expected.y) * f64::from(frame.bounds.height.saturating_sub(1));
+fn pixel_error(bounds: Rect, actual: NormPoint, expected: NormPoint) -> f64 {
+    let dx = (actual.x - expected.x) * f64::from(bounds.width.saturating_sub(1));
+    let dy = (actual.y - expected.y) * f64::from(bounds.height.saturating_sub(1));
     dx.hypot(dy)
 }
 
@@ -411,7 +411,7 @@ async fn ground(name: &str, motor: &dyn Motor, obs: Observation, target: &Ground
     let mut sample = match result {
         Ok(predicted) => {
             let mut sample = Sample::timed("grounding", elapsed);
-            sample.error_px = predicted.map(|p| pixel_error(&obs, p, target.expected));
+            sample.error_px = predicted.map(|p| pixel_error(obs.bounds, p, target.expected));
             if !sample
                 .error_px
                 .is_some_and(|error| error <= target.tolerance_px)
@@ -614,8 +614,7 @@ fn gui_tasks() -> impl Iterator<Item = (&'static str, Action)> {
     })
 }
 
-/// The desktop supplies independent pointer evidence. Only the Host can
-/// publish an action frame and admit an OS-GUI-20 proposal.
+/// Only the Host can publish an action frame and admit an OS-GUI-20 proposal.
 pub enum BenchSession<'a> {
     Observe(CaptureRequest),
     Local(&'a LocalHost),
@@ -623,7 +622,10 @@ pub enum BenchSession<'a> {
 }
 
 impl BenchSession<'_> {
-    async fn capture(&self, desktop: &dyn DesktopBackend) -> Result<Observation, BenchError> {
+    /// IPC v2 has JPEGs without the source timestamp. Raw timing samples need
+    /// a native read. On Windows the GDI reader synchronizes with the local HUD
+    /// and rejects overlap with another process's unprotected windows.
+    pub async fn capture(&self, desktop: &dyn DesktopBackend) -> Result<Observation, BenchError> {
         match self {
             Self::Local(host) => Ok(host.capture(CaptureRequest::default(), None).await?),
             Self::Observe(request) | Self::Attached(_, request) => {
@@ -635,7 +637,6 @@ impl BenchSession<'_> {
 
 async fn gui_task(
     host: &dyn Host,
-    desktop: &dyn DesktopBackend,
     session: &BenchSession<'_>,
     generation: u64,
     action: Action,
@@ -644,7 +645,7 @@ async fn gui_task(
         BenchSession::Attached(_, request) => request.clone(),
         _ => CaptureRequest::default(),
     };
-    let before = host.observe(request, None).await?;
+    let before = host.observe(request.clone(), None).await?;
     let status = host.status().await?;
     if status.generation_id != generation
         || !matches!(
@@ -684,11 +685,12 @@ async fn gui_task(
     let passed = if !executed {
         false
     } else if let Some(target) = target {
-        let after = session.capture(desktop).await?;
+        // The owner can hide its own shared layer for both pointer samples.
+        let after = host.observe(request, None).await?;
         after.bounds == before.bounds
             && after
                 .pointer
-                .is_some_and(|p| pixel_error(&after, p.point, target) <= 1.)
+                .is_some_and(|p| pixel_error(after.bounds, p.point, target) <= 1.)
     } else {
         let after = host.status().await?;
         after.generation_id == generation && after.scene_revision > status.scene_revision
@@ -698,7 +700,6 @@ async fn gui_task(
 
 async fn measure_gui(
     samples: &mut Vec<Sample>,
-    desktop: &dyn DesktopBackend,
     session: &BenchSession<'_>,
 ) -> Result<(), BenchError> {
     let host: &dyn Host = match session {
@@ -713,7 +714,7 @@ async fn measure_gui(
     for (index, (name, action)) in gui_tasks().enumerate() {
         let mut sample = if let Some(id) = generation {
             let start = Instant::now();
-            let result = gui_task(host, desktop, session, id, action).await;
+            let result = gui_task(host, session, id, action).await;
             let mut result_sample = Sample::timed("os_gui_20", start.elapsed());
             match result {
                 Ok((obs, passed, command_elapsed)) => {
@@ -752,7 +753,6 @@ async fn capture(
     let mut previous = None;
     for _ in 0..20 {
         let start = Instant::now();
-        // Only the owner coordinates HUD exclusion when a GUI session is active.
         let frame = session.capture(desktop).await?;
         let mut sample = Sample::timed("capture", start.elapsed());
         sample.observation_id = Some(frame.observation_id);
@@ -845,7 +845,7 @@ pub async fn run_benchmarks_with(
         }
     }
     samples.push(brain_ttft(&*models.brain).await);
-    measure_gui(&mut samples, desktop, &session).await?;
+    measure_gui(&mut samples, &session).await?;
     write_reports(output, &samples)
 }
 

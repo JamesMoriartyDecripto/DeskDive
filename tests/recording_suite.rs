@@ -8,6 +8,7 @@ use std::{
 use deskdive::{
     audio::{AudioTap, TapSource},
     config::RecordingSettings,
+    overlay::hud_snapshot::Exclusion,
     recording::{
         ActiveRecordingSession, FakeRecordingBackend, RecordingBackend, RecordingController,
         RecordingError, RecordingErrorCode, RecordingStartRequest, RecordingState, RecordingStatus,
@@ -29,9 +30,9 @@ fn hud_snapshot_tracks_exclusion_until_cleared() {
         width: 1,
         height: 1,
     };
-    hud_snapshot::update(area, true, None, None, false, None);
+    hud_snapshot::update(area, Exclusion::All, None, None, false, None);
     assert_eq!(hud_snapshot::overlay_excluded(), Some(true));
-    hud_snapshot::update(area, false, None, None, false, None);
+    hud_snapshot::update(area, Exclusion::None, None, None, false, None);
     assert_eq!(hud_snapshot::overlay_excluded(), Some(false));
     assert!(hud_snapshot::current().is_none());
 
@@ -71,10 +72,19 @@ fn hud_pixels_are_retained_only_while_recording() {
         height: 1,
     };
     let canvas = tiny_skia::Pixmap::new(1, 1).unwrap();
-    let paint = || hud_snapshot::update(area, true, None, None, false, Some((area, &canvas)));
+    let paint = || {
+        hud_snapshot::update(
+            area,
+            Exclusion::All,
+            None,
+            None,
+            false,
+            Some((area, &canvas)),
+        )
+    };
     paint();
     assert!(hud_snapshot::current().is_none());
-    let guard = hud_snapshot::begin_recording();
+    let guard = hud_snapshot::begin_recording(true);
     paint();
     assert!(hud_snapshot::current().unwrap().canvas.is_some());
     drop(guard);
@@ -82,6 +92,101 @@ fn hud_pixels_are_retained_only_while_recording() {
     assert!(hud_snapshot::current().is_none());
     paint();
     assert!(hud_snapshot::current().is_none());
+    hud_snapshot::clear();
+}
+
+#[test]
+fn windows_recording_adds_only_excluded_layers_to_the_sink_copy() {
+    use deskdive::{desktop::Rect, overlay::hud_snapshot};
+    let _lock = HUD_LOCK.lock().unwrap();
+    let area = Rect {
+        x: -2,
+        y: 8,
+        width: 4,
+        height: 1,
+    };
+    let cell = |x| Rect {
+        x,
+        width: 1,
+        ..area
+    };
+    let mut red = tiny_skia::Pixmap::new(1, 1).unwrap();
+    red.data_mut().copy_from_slice(&[128, 0, 0, 128]);
+    let _guard = hud_snapshot::begin_recording(true);
+    for exclusion in [Exclusion::All, Exclusion::TrustedOnly, Exclusion::None] {
+        let mut source = [[0, 0, 0, 255]; 4];
+        if exclusion == Exclusion::TrustedOnly {
+            source[0] = [0, 128, 0, 255]; // already captured passive mark
+        }
+        if exclusion == Exclusion::None {
+            source[1..].fill([0, 0, 128, 255]);
+        }
+        hud_snapshot::update(
+            area,
+            exclusion,
+            Some((cell(0), &red)),
+            Some((cell(1), &red)),
+            false,
+            Some((cell(-1), &red)),
+        );
+        let original = source;
+        // WGC can reuse a source frame. Two packets must not accumulate paint.
+        for _ in 0..2 {
+            let mut sink = source;
+            if let Some(hud) = hud_snapshot::for_recording(true).unwrap() {
+                hud_snapshot::composite(sink.as_flattened_mut(), area, &hud);
+            }
+            assert_eq!(sink[0], original[0]);
+            assert_eq!(sink[1..], [[0, 0, 128, 255]; 3]);
+            assert_eq!(source, original);
+        }
+        if exclusion == Exclusion::All {
+            assert!(hud_snapshot::for_recording(false).unwrap().is_none());
+        } else {
+            assert_eq!(
+                hud_snapshot::for_recording(false).unwrap_err().code,
+                RecordingErrorCode::CleanUnsupported
+            );
+        }
+    }
+    hud_snapshot::clear();
+}
+
+#[test]
+fn clean_recording_rejects_a_queued_shared_frame_even_after_withdrawal() {
+    use deskdive::{desktop::Rect, overlay::hud_snapshot};
+    let _lock = HUD_LOCK.lock().unwrap();
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let paint = |exclusion| hud_snapshot::update(area, exclusion, None, None, true, None);
+    paint(Exclusion::TrustedOnly);
+    assert_eq!(
+        hud_snapshot::for_recording(false).unwrap_err().code,
+        RecordingErrorCode::CleanUnsupported
+    );
+    assert!(hud_snapshot::for_recording(true).is_ok());
+    paint(Exclusion::All);
+    let guard = hud_snapshot::begin_recording(false);
+    assert!(hud_snapshot::for_recording(false).unwrap().is_none());
+    paint(Exclusion::TrustedOnly);
+    paint(Exclusion::All);
+    assert_eq!(
+        hud_snapshot::for_recording(false).unwrap_err().code,
+        RecordingErrorCode::CleanUnsupported
+    );
+    drop(guard);
+    assert!(hud_snapshot::for_recording(false).unwrap().is_none());
+    paint(Exclusion::Mixed);
+    for include in [true, false] {
+        assert_eq!(
+            hud_snapshot::for_recording(include).unwrap_err().code,
+            RecordingErrorCode::CleanUnsupported
+        );
+    }
     hud_snapshot::clear();
 }
 
@@ -337,6 +442,33 @@ async fn live_disk_cap_stops_and_finalizes_without_deleting_any_movie() {
     );
     assert_eq!(fs::read(old).unwrap(), vec![11; 1024 * 1024 - 8]);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn clean_capture_loss_preserves_the_finalized_prefix_and_reports_the_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeRecordingBackend::default().with_stop_error(
+        RecordingErrorCode::CleanUnsupported,
+        "shared layer became visible",
+    );
+    let mut config = settings(dir.path());
+    config.include_hud = false;
+    let controller = RecordingController::with_backend(config, None, None, Arc::new(backend));
+    controller.start().await.unwrap();
+    assert_eq!(
+        controller.stop().await.unwrap_err().code,
+        RecordingErrorCode::CleanUnsupported
+    );
+    let status = controller.status();
+    assert_eq!(status.state, RecordingState::Failed);
+    assert_eq!(
+        status.error_code,
+        Some(RecordingErrorCode::CleanUnsupported)
+    );
+    let file = status.last_file.unwrap();
+    assert!(!file.ends_with(".part.mp4"));
+    assert_eq!(fs::read(file).unwrap(), b"fake-mp4");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[tokio::test]

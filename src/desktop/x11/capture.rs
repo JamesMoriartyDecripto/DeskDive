@@ -154,11 +154,52 @@ impl Capture {
         Ok(frame)
     }
 
+    fn check_foreign_huds(&self, conn: &RustConnection, huds: &HudSnapshot) -> XResult<()> {
+        // Pipeline property requests. Only tagged windows need a map-state
+        // round trip, and a window destroyed since QueryTree can be ignored.
+        let children = conn.query_tree(self.key.root)?.reply()?.children;
+        // Headless readers must not create HUD atoms. Another process can
+        // introduce them at any time after this connection was opened.
+        let pill = conn.intern_atom(true, PILL_ATOM)?;
+        let canvas = conn.intern_atom(true, CANVAS_ATOM)?;
+        let panel = conn.intern_atom(true, PANEL_ATOM)?;
+        let mut properties = Vec::new();
+        for window in children {
+            if !huds
+                .windows
+                .iter()
+                .any(|h| h.surfaces().any(|id| id == window))
+            {
+                properties.push((window, conn.list_properties(window)?));
+            }
+        }
+        let atoms = [
+            pill.reply()?.atom,
+            canvas.reply()?.atom,
+            panel.reply()?.atom,
+        ];
+        for (window, cookie) in properties {
+            if let Some(props) = skip_missing_window(cookie.reply())?
+                && props.atoms.iter().any(|atom| atoms.contains(atom))
+                && let Some(attrs) =
+                    skip_missing_window(conn.get_window_attributes(window)?.reply())?
+                && attrs.map_state == xproto::MapState::VIEWABLE
+            {
+                return Err(DesktopError::Unavailable(
+                    "Another DeskDive HUD is visible on X11".into(),
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     fn grab_frame(&mut self, conn: &Arc<RustConnection>, b: Rect) -> XResult<RgbaImage> {
         // A worker can start, map or close during a readback. Retry with the
         // new set of surfaces, never publish a frame spanning the handover.
         for _ in 0..3 {
             let huds = self.key.huds();
+            self.check_foreign_huds(conn, &huds)?;
             // During handover one owner's hide cannot cover the other
             // owner's windows, even on a display without a compositor.
             let guarded = huds
@@ -209,6 +250,7 @@ impl Capture {
             if hidden.windows.iter().any(|h| h.visible) {
                 return Ok(None);
             }
+            self.check_foreign_huds(conn, &hidden)?;
             let image = self.readback.read_drawable(conn, self.key.root, b)?;
             Ok(hidden.matches(&self.key.huds()).then_some(image))
         })();

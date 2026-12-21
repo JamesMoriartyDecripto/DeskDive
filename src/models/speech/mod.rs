@@ -79,11 +79,33 @@ pub(super) fn bind(
             )?
             .routed(billing, false),
         )),
-        "openai-transcription" | "openai-transcribe" | "openai-stt" => Ok(Arc::new(
-            openai::Transcriber::new(profile, api_key, billing)?,
-        )),
+        "openai-transcription" | "openai-transcribe" | "openai-stt" => {
+            // A public RoutePlan can change after provider validation.
+            if transcription_language(&billing).is_some_and(|tag| !valid_language_tag(tag)) {
+                return Err(ModelError::Config(
+                    "Invalid transcription language tag".into(),
+                ));
+            }
+            Ok(Arc::new(openai::Transcriber::new(
+                profile, api_key, billing,
+            )?))
+        }
         _ => Err(ModelError::Config("Unknown speech adapter".into())),
     }
+}
+
+fn transcription_language(billing: &Billing) -> Option<&str> {
+    billing.route()?.transcription_language.as_deref()
+}
+
+fn valid_language_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let language = parts.next().unwrap_or_default();
+    (2..=8).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 // Speech::open is shared with streaming duplex adapters. Bind the per-owner

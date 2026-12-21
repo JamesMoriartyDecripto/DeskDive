@@ -24,7 +24,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1"><img alt="Release v0.4.1" src="https://img.shields.io/badge/release-v0.4.1-D94E28?style=flat-square"></a>
+  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.2"><img alt="Release v0.4.2" src="https://img.shields.io/badge/release-v0.4.2-D94E28?style=flat-square"></a>
   <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="../../skills/deskdive/SKILL.md"><img alt="Works with Claude Code, Codex, OpenCode, Cursor" src="https://img.shields.io/badge/works%20with-Claude%20Code%20|%20Codex%20|%20OpenCode%20|%20Cursor-111214?style=flat-square"></a>
@@ -68,17 +68,17 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 Los binarios precompilados oficiales y `SHA256SUMS` se publican únicamente en [GitHub Releases](https://github.com/lymvista/DeskDive/releases) y se indexan en [lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/). Los sitios de descarga de terceros y los paquetes mantenidos por la comunidad no están afiliados y pueden apuntar a versiones anteriores; verifica las descargas contra el archivo `SHA256SUMS` del lanzamiento antes de ejecutarlas.
 
 <details>
-<summary>Descargas directas v0.4.1 y notas de primer inicio</summary>
+<summary>Descargas directas v0.4.2 y notas de primer inicio</summary>
 
 | Plataforma | Archivo (`SHA256SUMS` junto al binario) | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: Sin firma Authenticode aún; verifica [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS) y pulsa **Más información -> Ejecutar de todas formas** si aparece SmartScreen.
+- **Windows**: Sin firma Authenticode aún; verifica [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS) y pulsa **Más información -> Ejecutar de todas formas** si aparece SmartScreen.
 - **macOS**: Quita cuarentena (`xattr -d com.apple.quarantine "$(command -v deskdive)"`) y concede Grabación de pantalla y Accesibilidad. Ver [docs/macos.md](../macos.md).
 - **Linux X11 / Wayland**: Incluye `--features wayland` con base `GLIBC 2.39` (Ubuntu 24.04). En KDE Plasma ejecuta `deskdive register` una vez. Ver [docs/wayland.md](../wayland.md).
 
@@ -90,7 +90,7 @@ Los binarios precompilados oficiales y `SHA256SUMS` se publican únicamente en [
 
 | Caso de uso | Comando inicial | Qué incluye |
 | --- | --- | --- |
-| **Asistente independiente** | `deskdive ui`<br>`deskdive run --text-only` | Asistente inicial de 3 pasos, 7 idiomas de interfaz (incluye ruso), consola de terminal en 4 vistas (`Live`, `Models`, `Activity`, `System`), grabación local opcional y sesiones por voz o texto. |
+| **Asistente independiente** | `deskdive ui`<br>`deskdive run --text-only` | Asistente inicial de 3 pasos, 8 idiomas de interfaz (incluye alemán y ruso), consola de terminal en 4 vistas (`Live`, `Models`, `Activity`, `System`), grabación local opcional y sesiones por voz o texto. |
 | **Herramientas para agentes (MCP)** | `deskdive connect claude-code`<br><sub>También: `codex`, `opencode`, `cursor`, `antigravity`</sub> | Registra `deskdive mcp` de forma no destructiva (6 herramientas: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). |
 | **CLI con scripts y ACP local** | `deskdive doctor --json`<br>`deskdive uplink list` | 19 comandos con `--json` (incluye `record`) y enlaces ACP locales para `qwen`, `gemini`, `claude-agent-acp`, `codex-acp` y `qodercli`. |
 
@@ -125,7 +125,7 @@ Cuatro capas limpias: puntos de entrada (`ui`, `cli`, `mcp`, `uplink`, HUD nativ
 | **Modelos** | Cualquier modelo en 5 roles intercambiables | Solo modelos de OpenAI |
 | **Plataformas** | Linux (X11 y Wayland), macOS, Windows | App de ChatGPT en macOS y Windows (sin Linux) |
 | **Distribución y coste** | Binario único ~10–14 MB; $0 local o tus claves | ChatGPT Pro (`$100–$500/mes`) o Business Premium (`$125/mes`); promo de 1 h/sem en Plus y Business Standard hasta el 2 de enero de 2027 |
-| **Interfaces** | TUI (7 idiomas), CLI de 19 comandos (`--json`), MCP, ACP local | UI de escritorio de consumo |
+| **Interfaces** | TUI (8 idiomas), CLI de 19 comandos (`--json`), MCP, ACP local | UI de escritorio de consumo |
 
 *Datos de comparación verificados el 20 de diciembre de 2026.*
 
@@ -148,4 +148,4 @@ Metodología completa y límites conocidos en [docs/benchmarks.md](../benchmarks
 
 - **Guías**: [Arquitectura](../architecture.md) · [Configuración (`v1` y migración `v0.3`)](../configuration.md) · [CLI, TUI y ACP](../cli-and-tui.md) · [Benchmarks y límites](../benchmarks.md) · [macOS](../macos.md) · [Wayland y X11](../wayland.md)
 - **Web e índice IA**: [Website](https://lymvista.github.io/DeskDive/) · [Nota v0.4.0 (7 idiomas)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
-- **Comunidad**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [Política de firma de código](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+- **Comunidad**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md) · [Política de firma de código](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)

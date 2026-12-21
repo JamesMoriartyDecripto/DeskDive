@@ -208,11 +208,14 @@ impl InteractiveWire for GeminiLive {
                     .map(|call| ToolCall {
                         id: call["id"].as_str().unwrap_or_default().into(),
                         name: call["name"].as_str().unwrap_or_default().into(),
-                        args: Ok(call
-                            .get("args")
-                            .filter(|v| !v.is_null())
-                            .cloned()
-                            .unwrap_or_else(|| json!({}))),
+                        args: Ok(if call["name"] == "save_screenshot" {
+                            call["args"].clone()
+                        } else {
+                            call.get("args")
+                                .filter(|v| !v.is_null())
+                                .cloned()
+                                .unwrap_or_else(|| json!({}))
+                        }),
                     })
                     .collect(),
             ));
@@ -359,7 +362,8 @@ mod tests {
                 ExecutionMode::DryRun,
                 ExecutionMode::Guide,
             ] {
-                let decls = gemini_declarations(history::declarations_for_mode(motor, mode, true));
+                let decls =
+                    gemini_declarations(history::declarations_for_mode(motor, mode, true, true));
                 assert!(!decls.is_empty());
                 for decl in &decls {
                     assert!(

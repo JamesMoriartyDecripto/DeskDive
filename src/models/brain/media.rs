@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::{control::ResultMsg, models::ModelError};
 
+/// HTTP Brain image settings. Aggregate and Realtime set their own limits.
 #[derive(Clone, Debug)]
 pub struct Vision {
     pub vision_max_edge: u32,
@@ -15,7 +16,7 @@ pub struct Vision {
 impl Default for Vision {
     fn default() -> Self {
         Self {
-            vision_max_edge: 1024,
+            vision_max_edge: 1280,
             image_detail: "auto".into(),
         }
     }

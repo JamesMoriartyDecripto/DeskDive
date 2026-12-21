@@ -323,7 +323,7 @@ impl Mf {
             let dst = std::slice::from_raw_parts_mut(data, bytes.len());
             dst.copy_from_slice(bytes);
             if let Some((area, hud)) = hud {
-                composite(dst, area, hud);
+                hud_snapshot::composite(dst, area, hud);
             }
             check((buffer.v().unlock)(buffer.0), "Unlock")?;
             check((buffer.v().set_length)(buffer.0, len), "SetCurrentLength")?;
@@ -741,7 +741,7 @@ impl Drop for Wgc {
 }
 
 impl Wgc {
-    fn start(area: Rect, pixels: &mut [u8]) -> Result<Self> {
+    fn start(area: Rect, pixels: &mut [u8], include_hud: bool) -> Result<Self> {
         let rt = WinRt::new()?;
         let factory = rt.factory::<ItemFactory>(
             "Windows.Graphics.Capture.GraphicsCaptureItem",
@@ -843,12 +843,15 @@ impl Wgc {
             _d3d: d3d,
             _rt: rt,
         };
-        check(
-            unsafe { (capture.session.v().start)(capture.session.0) },
-            "StartCapture",
-        )?;
+        {
+            let _guard = reserve_frame(include_hud)?;
+            check(
+                unsafe { (capture.session.v().start)(capture.session.0) },
+                "StartCapture",
+            )?;
+        }
         let start = Instant::now();
-        while !capture.read(pixels)? {
+        while !capture.read(pixels, include_hud)? {
             if start.elapsed() > Duration::from_secs(1) {
                 return Err(unavailable("Windows Graphics Capture delivered no frames"));
             }
@@ -857,7 +860,8 @@ impl Wgc {
         Ok(capture)
     }
 
-    fn read(&self, pixels: &mut [u8]) -> Result<bool> {
+    fn read(&self, pixels: &mut [u8], include_hud: bool) -> Result<bool> {
+        let _guard = reserve_frame(include_hud)?;
         let mut raw = null_mut();
         check(
             unsafe { (self.pool.v().next)(self.pool.0, &mut raw) },
@@ -959,7 +963,8 @@ impl Gdi {
         }
     }
 
-    fn read(&self, area: Rect, pixels: &mut [u8]) -> Result<()> {
+    fn read(&self, area: Rect, pixels: &mut [u8], include_hud: bool) -> Result<()> {
+        let _guard = reserve_frame(include_hud)?;
         unsafe {
             if BitBlt(
                 self.dc,
@@ -1003,59 +1008,12 @@ impl Drop for Gdi {
     }
 }
 
-fn check_hud(include_hud: bool, excluded: Option<bool>) -> Result<()> {
-    if !include_hud && excluded == Some(false) {
-        return Err(RecordingError::new(
-            Code::CleanUnsupported,
-            "Windows display capture cannot exclude the DeskDive HUD without active WDA_EXCLUDEFROMCAPTURE",
-        ));
-    }
-    Ok(())
-}
-
-fn hud_to_composite(
-    include_hud: bool,
-    snapshot: Option<&HudSnapshot>,
-) -> Result<Option<&HudSnapshot>> {
-    check_hud(include_hud, snapshot.map(|hud| hud.excluded))?;
-    // WGC and GDI already capture a visible HUD when exclusion is inactive.
-    Ok(snapshot.filter(|hud| include_hud && hud.excluded))
-}
-
-// tiny-skia stores premultiplied RGBA. Bounds are absolute virtual-desktop
-// pixels, so clip each surface before translating into the selected monitor.
-fn composite(frame: &mut [u8], area: Rect, hud: &HudSnapshot) {
-    for (bounds, image) in [&hud.canvas, &hud.pill, &hud.panel].into_iter().flatten() {
-        let dx = i64::from(bounds.x) - i64::from(area.x);
-        let dy = i64::from(bounds.y) - i64::from(area.y);
-        let left = dx.max(0);
-        let right = (dx + i64::from(image.width())).min(i64::from(area.width));
-        if right <= left {
-            continue;
-        }
-        let bottom = (dy + i64::from(image.height())).min(i64::from(area.height));
-        let n = (right - left) as usize * 4;
-        for y in dy.max(0)..bottom {
-            let src = ((y - dy) * i64::from(image.width()) + left - dx) as usize * 4;
-            let dst = (y * i64::from(area.width) + left) as usize * 4;
-            let row = image.data()[src..src + n].as_chunks::<4>().0;
-            for (out, &[r, g, b, a]) in frame[dst..dst + n]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(row)
-            {
-                if a == 0 {
-                    continue;
-                }
-                let inv = u16::from(255 - a);
-                for (channel, color) in out.iter_mut().zip([b, g, r]) {
-                    *channel = color + ((u16::from(*channel) * inv + 127) / 255) as u8;
-                }
-                out[3] = 255;
-            }
-        }
-    }
+// Never keep the shared desktop-observation mutex across polling sleeps or encoding.
+fn reserve_frame(include_hud: bool) -> Result<Option<win32::CaptureGuard>> {
+    (!include_hud)
+        .then(win32::reserve_clean_capture)
+        .transpose()
+        .map_err(|e| RecordingError::new(Code::CleanUnsupported, e.to_string()))
 }
 
 enum Capture {
@@ -1064,14 +1022,14 @@ enum Capture {
 }
 
 impl Capture {
-    fn start(monitor: Rect, area: Rect, pixels: &mut [u8]) -> Result<Self> {
-        match Wgc::start(monitor, pixels) {
+    fn start(monitor: Rect, area: Rect, pixels: &mut [u8], include_hud: bool) -> Result<Self> {
+        match Wgc::start(monitor, pixels, include_hud) {
             Ok(capture) => Ok(Self::Wgc(capture)),
-            Err(e) if e.code == Code::PermissionDenied => Err(e),
+            Err(e) if matches!(e.code, Code::PermissionDenied | Code::CleanUnsupported) => Err(e),
             Err(e) => {
                 tracing::info!("Windows Graphics Capture unavailable ({e}), using GDI BitBlt");
                 let gdi = Gdi::new(area)?;
-                gdi.read(area, pixels)?;
+                gdi.read(area, pixels, include_hud)?;
                 Ok(Self::Gdi(gdi))
             }
         }
@@ -1106,7 +1064,7 @@ impl ActiveRecordingSession for Session {
 
 impl RecordingBackend for WinRecorder {
     fn probe(&self, settings: &RecordingSettings) -> Result<String> {
-        check_hud(settings.include_hud, hud_snapshot::overlay_excluded())?;
+        hud_snapshot::for_recording(settings.include_hud)?;
         Library::load(w!("mfplat.dll"))?;
         Library::load(w!("mfreadwrite.dll"))?;
         Ok("Media Foundation H.264".into())
@@ -1119,13 +1077,13 @@ impl RecordingBackend for WinRecorder {
         tap: Option<Arc<AudioTap>>,
         status: watch::Sender<RecordingStatus>,
     ) -> Result<Box<dyn ActiveRecordingSession>> {
-        check_hud(req.settings.include_hud, hud_snapshot::overlay_excluded())?;
+        hud_snapshot::for_recording(req.settings.include_hud)?;
         let (stop, rx) = mpsc::channel();
         let (ready, started) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("recording-win".into())
             .spawn(move || {
-                let _recording = hud_snapshot::begin_recording();
+                let _recording = hud_snapshot::begin_recording(req.settings.include_hud);
                 let result = record(req, temp_path, tap, &status, rx, ready);
                 if let Err(err) = &result {
                     status.send_modify(|s| {
@@ -1186,7 +1144,8 @@ fn record(
             "Recording destination already exists",
         ));
     }
-    let capture = Capture::start(monitor, area, &mut pixels)?;
+    let include_hud = req.settings.include_hud;
+    let capture = Capture::start(monitor, area, &mut pixels, include_hud)?;
     let source = match capture {
         Capture::Wgc(_) => "Windows Graphics Capture",
         Capture::Gdi(_) => "GDI BitBlt fallback",
@@ -1227,14 +1186,13 @@ fn record(
                 if !first {
                     match &capture {
                         Capture::Wgc(c) => {
-                            c.read(&mut pixels)?;
+                            c.read(&mut pixels, include_hud)?;
                         }
-                        Capture::Gdi(c) => c.read(area, &mut pixels)?,
+                        Capture::Gdi(c) => c.read(area, &mut pixels, include_hud)?,
                     }
                 }
-                let snapshot = hud_snapshot::current();
-                let hud = hud_to_composite(req.settings.include_hud, snapshot.as_deref())?
-                    .map(|hud| (area, hud));
+                let snapshot = hud_snapshot::for_recording(include_hud)?;
+                let hud = snapshot.as_deref().map(|hud| (area, hud));
                 video.writer.write(
                     video.stream,
                     &mf.packet(&pixels, pts, SECOND / i64::from(FPS), hud)?,
@@ -1290,8 +1248,16 @@ fn record(
     })();
     drop(capture);
     let elapsed_secs = start.elapsed().as_secs();
-    let result = result.and(video.writer.finish());
-    let has_audio = if let (Ok(()), Some(track)) = (&result, sound) {
+    // A clean-capture failure after the ready signal leaves a usable prefix.
+    // A failed Finalize must still prevent publication of the fragment.
+    let result = video.writer.finish().and(result);
+    let keep = result.is_ok()
+        || (!first
+            && !include_hud
+            && result
+                .as_ref()
+                .is_err_and(|e| e.code == Code::CleanUnsupported));
+    let has_audio = if let (true, Some(track)) = (keep, sound) {
         track.mux(&mf, &path, &audio, &movie).inspect_err(|error| {
             tracing::warn!(%error, "Media Foundation audio mux failed, keeping video-only recording");
             status.send_modify(|s| s.has_audio = false);
@@ -1314,48 +1280,6 @@ fn record(
 mod tests {
     use super::*;
     use tiny_skia::Pixmap;
-
-    fn hud(excluded: bool) -> HudSnapshot {
-        let workspace = Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        };
-        let mut pill = Pixmap::new(1, 1).unwrap();
-        pill.data_mut().copy_from_slice(&[128, 0, 0, 128]);
-        HudSnapshot {
-            workspace,
-            excluded,
-            pill: Some((workspace, pill)),
-            panel: None,
-            canvas: None,
-        }
-    }
-
-    #[test]
-    fn hud_off_requires_exclusion_only_for_a_visible_hud() {
-        let error = hud_to_composite(false, Some(&hud(false))).unwrap_err();
-        assert_eq!(error.code, Code::CleanUnsupported);
-        assert!(hud_to_composite(false, Some(&hud(true))).unwrap().is_none());
-        assert!(hud_to_composite(false, None).unwrap().is_none());
-    }
-
-    #[test]
-    fn hud_on_blends_the_pill_exactly_once() {
-        for excluded in [false, true] {
-            let hud = hud(excluded);
-            let mut frame = if excluded {
-                [0, 0, 0, 255]
-            } else {
-                [0, 0, 128, 255]
-            };
-            if let Some(layer) = hud_to_composite(true, Some(&hud)).unwrap() {
-                composite(&mut frame, hud.workspace, layer);
-            }
-            assert_eq!(frame, [0, 0, 128, 255], "excluded = {excluded}");
-        }
-    }
 
     #[test]
     fn hud_clips_premultiplied_layers_at_negative_monitor_origin() {
@@ -1380,7 +1304,6 @@ mod tests {
         panel.data_mut().copy_from_slice(&[0, 0, 128, 128]);
         let hud = HudSnapshot {
             workspace,
-            excluded: true,
             canvas: Some((workspace, canvas)),
             pill: Some((
                 Rect {
@@ -1402,7 +1325,7 @@ mod tests {
             )),
         };
         let mut frame = [100, 80, 60, 255].repeat(6);
-        composite(&mut frame, area, &hud);
+        hud_snapshot::composite(&mut frame, area, &hud);
         let pixels = frame.as_chunks::<4>().0;
         assert_eq!(pixels[0], [50, 40, 158, 255]);
         assert_eq!(pixels[1..5], [[100, 80, 60, 255]; 4]);

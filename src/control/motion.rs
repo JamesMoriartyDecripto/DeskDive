@@ -352,11 +352,7 @@ impl Work {
                     0 => return Err(ModelError::Protocol("Target not found".into()).into()),
                     1 => 0,
                     _ => {
-                        let input = RerankInput {
-                            query: query.clone(),
-                            candidates: candidates.iter().map(|c| c.label.clone()).collect(),
-                            frame: Some(frame.frame.clone()),
-                        };
+                        let input = RerankInput::grounded(query, frame, &candidates);
                         match self
                             .decide(|decider, ctx| decider.rerank_candidates(ctx, input))
                             .await?

@@ -36,21 +36,16 @@ pub(super) struct Output {
 }
 
 impl Output {
-    fn facts(&self) -> LogicalOutput {
-        let (w, h) = self.mode;
-        let (w, h) = if self.rotated { (h, w) } else { (w, h) };
-        let (width, height) = self.size.unwrap_or((w / self.scale, h / self.scale));
-        LogicalOutput {
-            name: self.name.clone(),
-            logical: Rect {
-                x: self.position.0,
-                y: self.position.1,
-                width,
-                height,
-            },
-            native: (w, h),
-            scale: (w as f64 / width as f64 + h as f64 / height as f64) * 0.5,
-        }
+    fn facts(&self) -> ResultOf<LogicalOutput> {
+        LogicalOutput::from_mode(
+            self.name.clone(),
+            self.position,
+            self.size,
+            Some(self.mode),
+            self.rotated,
+            self.scale,
+        )
+        .map_err(backend)
     }
 }
 
@@ -97,7 +92,10 @@ impl Display {
             self.sync(TIMEOUT)?;
         }
         let outputs = &self.state.outputs;
-        let facts: Vec<_> = outputs.iter().map(Output::facts).collect();
+        let facts = outputs
+            .iter()
+            .map(Output::facts)
+            .collect::<ResultOf<Vec<_>>>()?;
         let monitors = overlay_monitors(&facts).map_err(backend)?;
         Ok(monitors
             .into_iter()

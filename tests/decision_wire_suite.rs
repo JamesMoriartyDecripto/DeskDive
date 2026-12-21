@@ -1,5 +1,7 @@
 #[path = "models_motor_fixtures.rs"]
 pub mod fixture;
+#[path = "control_support.rs"]
+pub mod support;
 
 use std::{sync::Arc, time::Duration};
 
@@ -207,6 +209,110 @@ async fn systemone_uses_ordered_images_and_typed_questions_without_guessing_cand
     let score = &requests[5].body["questions"]["candidate"];
     assert_eq!(score["type"], "score");
     assert_eq!(score["criteria"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
+    use deskdive::{
+        control::{ControlError, ResultMsg, start_control},
+        desktop::{NormPoint, Primitive, Rect},
+        models::motor,
+    };
+
+    let left = json!({"label":"Save","point":[100,300],"bounds":[0,100,200,500]});
+    let right = json!({"label":"Save","point":[900,700],"bounds":[800,500,1000,900]});
+    let (url, groundings) = fixture::http(vec![
+        json!({"space":"norm1000","candidates":[left,right]}),
+        json!({"space":"norm1000","candidates":[right,left]}),
+        json!({"space":"norm1000","candidates":[left,right]}),
+        json!({"space":"norm1000","candidates":[right,left]}),
+    ])
+    .await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let allow = json!({"answers":{"review":{"type":"noul","noul":0.0}}});
+    let choice = |id: &str, confidence: f64| json!({"answers":{"candidate":{"type":"choice","choice":id,"confidence":confidence}}});
+    let (url, requests) = fixture::http(vec![
+        allow.clone(),
+        choice("candidate_1", 1.),
+        allow.clone(),
+        choice("candidate_0", 1.),
+        allow.clone(),
+        choice("candidate_1", 0.5),
+        allow,
+        choice("candidate_2", 1.),
+    ])
+    .await;
+    let mut models = routes(
+        &url,
+        "kind='seppia'\nprotocol='systemone'\nmodel='local'",
+        "",
+        None,
+    )
+    .unwrap();
+    let io = Arc::new(support::Harness::default());
+    io.observations
+        .lock()
+        .unwrap()
+        .extend((1..=4).map(observation));
+    models.motor = motor;
+    models.verify = io.clone();
+    let owner = start_control(support::config(), io.clone(), io.clone(), None, models)
+        .await
+        .unwrap();
+    let query = r#"{"query":"right Save","roi":{"x":-150,"y":75,"width":101,"height":51}}"#;
+    let submit = async || {
+        let envelope = support::envelope(&owner.status().await.unwrap());
+        owner.submit(envelope, support::query_click(query)).await
+    };
+    for _ in 0..2 {
+        assert!(matches!(submit().await.unwrap(), ResultMsg::Verified(_)));
+    }
+    for _ in 0..2 {
+        assert!(
+            matches!(submit().await, Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Ambiguous motor target")
+        );
+    }
+    let click = Primitive::Click {
+        point: NormPoint { x: 0.7, y: 0.6 },
+        button: MouseButton::Left,
+        count: 1,
+    };
+    assert_eq!(
+        *io.applied.lock().unwrap(),
+        [(1, click.clone()), (2, click)]
+    );
+    let bounds = Rect {
+        x: -70,
+        y: 100,
+        width: 21,
+        height: 21,
+    };
+    assert_eq!(
+        io.checks
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|check| check.target_roi)
+            .collect::<Vec<_>>(),
+        [Some(bounds); 2]
+    );
+    assert_eq!(groundings.await.unwrap().len(), 4);
+    let requests = requests.await.unwrap();
+    let left = ("0.3, 0.4", "x=25, y=15, w=11, h=11");
+    let right = ("0.7, 0.6", "x=65, y=25, w=11, h=11");
+    for (i, positions) in [(1, [left, right]), (3, [right, left])] {
+        let body = &requests[i].body;
+        let criteria = &body["questions"]["candidate"]["criteria"];
+        for (index, (position, bounds)) in positions.into_iter().enumerate() {
+            let id = format!("candidate_{index}");
+            let name = &criteria[&id];
+            assert_eq!(name, &body["state"]["candidates"][index]);
+            let description = name.as_str().unwrap();
+            for field in [id.as_str(), "Save", position, bounds] {
+                assert!(description.contains(field), "{description}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

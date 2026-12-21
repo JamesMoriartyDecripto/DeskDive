@@ -23,6 +23,9 @@ fn main() {
         let recorder = "src/recording/macos_recorder.m";
         println!("cargo:rerun-if-changed={recorder}");
         build.clone().file(recorder).compile("deskdive_recorder");
+        let input = "src/overlay/macos/input.m";
+        println!("cargo:rerun-if-changed={input}");
+        build.clone().file(input).compile("deskdive_input");
         build.file(file).compile("deskdive_capture");
         for framework in [
             "AVFoundation",

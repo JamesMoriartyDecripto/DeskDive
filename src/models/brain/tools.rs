@@ -91,6 +91,8 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         )
     };
     vec![
+        json!({"name":"save_screenshot","description":"Save one local screenshot on the operator's request.",
+            "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}),
         function(
             "move",
             "Hover the pointer without clicking. Do not call move before click, drag, or scroll.",
@@ -292,7 +294,11 @@ pub(in crate::models) fn batch<'a>(
     chat: bool,
 ) -> Result<(Vec<Update>, FinishOnSuccess), RejectedBatch> {
     let results: Vec<_> = calls
-        .map(|call| checked(motor, &call.name, call.args()?, chat))
+        .map(|call| {
+            let args = call.args()?;
+            super::trace::tool(call, &args, chat);
+            checked(motor, &call.name, args, chat)
+        })
         .collect();
     let mut finish = FinishOnSuccess::Never;
     let mut updates = Vec::with_capacity(results.len());
@@ -427,14 +433,14 @@ fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), T
             "drag" => {
                 query_only(&args["from"])
                     && query_only(&args["to"])
-                    && args.get("point").is_none()
-                    && args.get("bounds").is_none()
-                    && args.get("target").is_none()
+                    && ["point", "bounds", "target", "x", "y"]
+                        .iter()
+                        .all(|key| args.get(key).is_none())
             }
             "click" | "move" | "scroll" | "inspect" => {
                 (name == "inspect" && args.is_object() && args["target"].is_null()
                     || query_only(&args["target"]))
-                    && ["point", "bounds", "from", "to"]
+                    && ["point", "bounds", "from", "to", "x", "y"]
                         .iter()
                         .all(|key| args.get(key).is_none())
             }
@@ -450,14 +456,15 @@ fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), T
     Ok(())
 }
 
-fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> {
+pub(super) fn schema(name: &str) -> Option<&'static Value> {
     // Top-level keys do not vary with motor mode.
     static SCHEMAS: LazyLock<Vec<Value>> =
         LazyLock::new(|| declarations(super::MotorMode::Unspecified));
-    let schema = SCHEMAS
-        .iter()
-        .find(|tool| tool["name"] == name)
-        .ok_or_else(|| invalid("Unknown desktop tool"))?;
+    SCHEMAS.iter().find(|tool| tool["name"] == name)
+}
+
+fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> {
+    let schema = schema(name).ok_or_else(|| invalid("Unknown desktop tool"))?;
     if args.as_object().is_some_and(|args| {
         args.keys().any(|key| {
             !(chat && key == "finish_on_success")
@@ -475,21 +482,23 @@ fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> 
 /// before serde can discard an extra coordinate next to a valid target.
 pub(in crate::models) fn gateway_update(
     motor: super::MotorMode,
-    value: Value,
+    mut value: Value,
 ) -> Result<Update, ToolError> {
-    if let Some(steps) = value.get("block") {
+    if let Some(steps) = value.get_mut("block") {
         check_block_mode(motor, steps)?;
+        normalize_block_targets(steps, false)?;
     }
     if let Some(args) = value.get("semantic_action") {
         check_mode(motor, "semantic_action", args)?;
     }
-    if let Some(action) = value["ready"].as_object() {
+    if let Some(action) = value.get_mut("ready").and_then(Value::as_object_mut) {
         for (name, args) in action {
             check_mode(motor, name, args)?;
             // Typed text and wait carry a string and a Duration, respectively.
             if !matches!(name.as_str(), "text" | "wait") {
                 check_fields(name, args, false)?;
             }
+            normalize_action_targets(name, args, false)?;
         }
     }
     validated(serde_json::from_value(value).map_err(|_| super::transport::invalid_response())?)
@@ -504,6 +513,12 @@ pub(in crate::models) fn checked(
     chat: bool,
 ) -> Result<(Update, FinishOnSuccess), ToolError> {
     let validate = || -> Result<_, ToolError> {
+        if name == "save_screenshot" {
+            if !args.as_object().is_some_and(|obj| obj.is_empty()) {
+                return Err(invalid("save_screenshot requires an empty object").into());
+            }
+            return Ok((Update::StillExport, FinishOnSuccess::Never));
+        }
         check_mode(motor, name, &args)?;
         let finish = match args.get("finish_on_success") {
             None | Some(Value::Null | Value::Bool(false)) => FinishOnSuccess::Never,
@@ -546,10 +561,7 @@ fn sanitized(args: &Value, schema: &Value) -> Value {
 }
 
 pub(in crate::models) fn warn_rejected(name: &str, args: &Value, error: &ModelError) {
-    let tool = declarations(super::MotorMode::Unspecified)
-        .into_iter()
-        .find(|tool| tool["name"] == name)
-        .unwrap_or_default();
+    let tool = schema(name).unwrap_or(&Value::Null);
     tracing::warn!(
         tool = tool["name"].as_str().unwrap_or("<unknown>"),
         reason = %error,
@@ -665,6 +677,12 @@ fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError
     }
 }
 
+fn is_flat_point(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.len() == 2 && fields.contains_key("x") && fields.contains_key("y")
+    })
+}
+
 fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
     if let Some(query) = value.as_str() {
         let trimmed = query.trim();
@@ -683,9 +701,47 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
             return point(p, &format!("{field}.point")).map(Target::Point);
         }
     }
+    if is_flat_point(value) {
+        return point(value, field).map(Target::Point);
+    }
     Err(invalid(format!(
-        r#"{field} must contain exactly one of {{"query":"label"}} or {{"point":{{"x":0.5,"y":0.5}}}} with coordinates in [0,1]"#
+        r#"{field} must contain exactly one of {{"query":"label"}}, {{"point":{{"x":0.5,"y":0.5}}}} or {{"x":0.5,"y":0.5}} with coordinates in [0,1]"#
     )))
+}
+
+// Serde expects tagged targets. Only tool calls also accept bare query strings.
+fn normalize_action_targets(
+    name: &str,
+    args: &mut Value,
+    allow_strings: bool,
+) -> Result<(), ModelError> {
+    let fields: &[&str] = match name {
+        "move" | "click" | "scroll" | "inspect" => &["target"],
+        "drag" => &["from", "to"],
+        _ => return Ok(()),
+    };
+    for &field in fields {
+        if let Some(raw) = args.get_mut(field)
+            && (is_flat_point(raw) || (allow_strings && raw.is_string()))
+        {
+            *raw = json!(target(raw, field)?);
+        }
+    }
+    Ok(())
+}
+
+fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(), ModelError> {
+    let Some(steps) = steps.as_array_mut() else {
+        return Ok(());
+    };
+    for step in steps {
+        for name in ["move", "click", "scroll"] {
+            if let Some(args) = step.get_mut(name) {
+                normalize_action_targets(name, args, allow_strings)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
@@ -701,22 +757,7 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
     let action = match name {
         "action_block" => {
             let mut steps = args["steps"].clone();
-            if let Some(items) = steps.as_array_mut() {
-                for item in items {
-                    let Some(map) = item.as_object_mut() else {
-                        continue;
-                    };
-                    for variant in ["move", "click", "scroll"] {
-                        if let Some(body) = map.get_mut(variant).and_then(Value::as_object_mut)
-                            && let Some(raw) = body.get("target")
-                            && raw.is_string()
-                            && let Ok(Target::Query(q)) = target(raw, "target")
-                        {
-                            body.insert("target".into(), json!({"query": q}));
-                        }
-                    }
-                }
-            }
+            normalize_block_targets(&mut steps, true)?;
             return serde_json::from_value(steps)
                 .map(Update::Block)
                 .map_err(|_| invalid("Expected 1 to 3 complete action steps"));
@@ -866,6 +907,25 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_flat_targets_follow_the_motor_mode() {
+        use super::super::MotorMode;
+
+        let point = json!({"x":0.0,"y":1.0});
+        for raw in [
+            json!({"ready":{"move":{"target":point}}}),
+            json!({"ready":{"drag":{"from":point,"to":{"x":1.0,"y":0.0}}}}),
+            json!({"block":[{"wait":{"ms":1}},{"scroll":{"target":point,"delta":1}}]}),
+        ] {
+            assert!(
+                gateway_update(MotorMode::Grounded, raw.clone())
+                    .unwrap_err()
+                    .is_target_mismatch()
+            );
+            assert!(gateway_update(MotorMode::Direct, raw).is_ok());
+        }
+    }
 
     #[test]
     fn block_schema_and_gateway_enforce_the_same_grounded_targets() {

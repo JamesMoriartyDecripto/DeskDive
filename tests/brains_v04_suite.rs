@@ -1,13 +1,23 @@
+#[path = "models_motor_fixtures.rs"]
+pub mod fixture;
 #[path = "control_support.rs"]
 pub mod support;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
+    config::{AppConfig, EnvFileStore},
     control::{Action, Envelope, ResultMsg, SessionState, Update},
-    models::{BrainEvent, BrainInput, ModelCapabilities, TurnAuthority},
+    models::{
+        BrainEvent, BrainInput, ModelCapabilities, TurnAuthority, routing::build_models_for_app,
+    },
 };
+use futures::{SinkExt, StreamExt, TryStreamExt, stream};
+use image::{GenericImageView, RgbaImage};
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use support::{Harness, envelope};
 use tokio::time::timeout;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 async fn until(condition: impl Fn() -> bool) {
     timeout(Duration::from_secs(3), async {
@@ -28,6 +38,135 @@ fn duplex() -> Arc<Harness> {
         },
         ..Default::default()
     })
+}
+
+async fn send_to_brain(kind: &str, endpoint: &str, vision: &str, inputs: Vec<BrainInput>) {
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version = 1
+        [routing]
+        brain = "peer"
+        [providers.peer]
+        kind = "{kind}"
+        endpoint = "{endpoint}"
+        model = "vision"
+        api_key_env = "CARGO_PKG_NAME"
+        {vision}
+        "#
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    build_models_for_app(&app, &EnvFileStore::new(dir.path().join("env")))
+        .unwrap()
+        .brain
+        .open(fixture::ctx(), stream::iter(inputs).boxed())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+}
+
+fn screen(frame: RgbaImage) -> BrainInput {
+    let mut observation = fixture::observation(1);
+    (observation.bounds.width, observation.bounds.height) = frame.dimensions();
+    observation.frame = Arc::new(frame);
+    BrainInput::Observation {
+        observation,
+        scene_revision: 1,
+    }
+}
+
+fn jpeg_data(url: &Value) -> &str {
+    url.as_str()
+        .unwrap()
+        .strip_prefix("data:image/jpeg;base64,")
+        .unwrap()
+}
+
+fn jpeg_dimensions(data: &str) -> (u32, u32) {
+    image::load_from_memory(&STANDARD.decode(data).unwrap())
+        .unwrap()
+        .dimensions()
+}
+
+#[tokio::test]
+async fn http_brain_resizes_to_the_default_or_explicit_edge_without_upscaling() {
+    for (vision, (width, height), expected) in [
+        ("", (1600, 900), (1280, 720)),
+        ("vision_max_edge = 1568", (1600, 900), (1568, 882)),
+        ("", (320, 240), (320, 240)),
+    ] {
+        let (url, requests) = fixture::http(vec![json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        })])
+        .await;
+        let inputs = vec![
+            screen(RgbaImage::new(width, height)),
+            BrainInput::Text("inspect".into()),
+        ];
+        send_to_brain("openai-compat", &url, vision, inputs).await;
+        let requests = requests.await.unwrap();
+        let data = jpeg_data(&requests[0].body["messages"][0]["content"][1]["image_url"]["url"]);
+        assert_eq!(jpeg_dimensions(data), expected);
+    }
+}
+
+#[tokio::test]
+async fn aggregate_keeps_the_source_size_unless_an_edge_is_configured() {
+    for (vision, expected) in [("", (1600, 900)), ("vision_max_edge = 1568", (1568, 882))] {
+        let (url, requests) = fixture::http(vec![json!({"type": "finished"})]).await;
+        let inputs = vec![screen(RgbaImage::new(1600, 900))];
+        send_to_brain("aggregate", &url, vision, inputs).await;
+        let requests = requests.await.unwrap();
+        let data = requests[0].body["input"]["observation"]["jpeg"]
+            .as_str()
+            .unwrap();
+        assert_eq!(jpeg_dimensions(data), expected);
+    }
+}
+
+async fn realtime_dimensions(vision: &str, frame: RgbaImage) -> (u32, u32) {
+    async fn read(socket: &mut fixture::ws::Socket) -> Value {
+        let message = socket.next().await.unwrap().unwrap();
+        serde_json::from_slice(&message.into_data()).unwrap()
+    }
+
+    let (listener, url) = fixture::ws::listener().await;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket
+            .send(Message::text(r#"{"type":"session.created"}"#))
+            .await
+            .unwrap();
+        let update = read(&mut socket).await;
+        assert_eq!(update["type"], "session.update");
+        let ack = json!({"type": "session.updated", "session": update["session"]});
+        socket.send(Message::text(ack.to_string())).await.unwrap();
+        read(&mut socket).await
+    });
+    send_to_brain("openai-realtime", &url, vision, vec![screen(frame)]).await;
+    let request = server.await.unwrap();
+    let data = jpeg_data(&request["item"]["content"][0]["image_url"]);
+    assert!(data.len() <= 256 * 1024);
+    jpeg_dimensions(data)
+}
+
+#[tokio::test]
+async fn realtime_keeps_its_1024_default_and_caps_base64_even_with_an_override() {
+    let frame = RgbaImage::new(1600, 900);
+    assert_eq!(realtime_dimensions("", frame).await, (1024, 576));
+    let vision = "vision_max_edge = 1568";
+    let portrait = RgbaImage::new(900, 1600);
+    assert_eq!(realtime_dimensions(vision, portrait).await, (882, 1568));
+
+    // The resized noise frame crosses 256 KiB only after Base64 encoding.
+    let mut seed = 1u32;
+    let noise = RgbaImage::from_fn(1600, 112, |_, _| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        image::Rgba(seed.to_le_bytes())
+    });
+    let (width, _) = realtime_dimensions(vision, noise).await;
+    assert!(width < 1568);
 }
 
 #[tokio::test]

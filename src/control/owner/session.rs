@@ -5,6 +5,7 @@ use crate::telemetry::history::{
 };
 
 pub(super) struct Turn {
+    pub(super) still_requested: bool,
     started: Instant,
     generation_id: u64,
     steps: Vec<HistoryStep>,
@@ -91,8 +92,12 @@ impl Owner {
         ) {
             return Ok(SessionResetOutcome::AgentPermissionActive);
         }
+        let caps = self.desktop.capabilities();
         let next_state = match self.status.state {
             Paused | Terminated | Editing => self.status.state,
+            _ if self.monitor == MonitorState::Failed && caps.capture && !caps.input_injection => {
+                Ready
+            }
             _ if self.monitor != MonitorState::Healthy => Paused,
             _ => Ready,
         };
@@ -109,6 +114,7 @@ impl Owner {
             .retire_session(&self.status.session_id)
             .await;
         self.status.session_id = Uuid::new_v4().to_string();
+        self.status.pause_cause = None;
         self.client_observation = None;
         self.capture_request = self.config.capture.clone();
         if next_state == Ready {
@@ -137,6 +143,7 @@ impl Owner {
             self.authority.reactivate();
             self.progress = gate::ProgressGuard::default();
             self.status.state = Ready;
+            self.status.pause_cause = None;
             self.listen();
             self.present().await?;
         }
@@ -186,6 +193,14 @@ impl Owner {
     }
 
     pub(super) fn cancel_work(&mut self) {
+        self.retire_pointing();
+        if matches!(
+            self.still_notice,
+            Some((StillExportNotice::Saving | StillExportNotice::Reviewing, _))
+        ) {
+            self.still_notice = None;
+        }
+        self.input_use = InputUse::Free;
         self.active_command = None;
         self.review_observation = None;
         std::mem::take(&mut self.token).cancel();
@@ -220,6 +235,11 @@ impl Owner {
         let _ = self.interrupt(Paused).await;
     }
 
+    pub(super) async fn pause_for(&mut self, cause: PauseCause) -> Result<(), ControlError> {
+        self.status.pause_cause = Some(cause);
+        self.interrupt(Paused).await
+    }
+
     pub(super) async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
         let cause = if blocked(state) {
             ControlError::Blocked(state)
@@ -251,7 +271,11 @@ impl Owner {
         self.retire_generation();
         self.status.scene_revision += 1;
         self.status.state = state;
+        if state != Paused {
+            self.status.pause_cause = None;
+        }
         self.status.review_id = None;
+        self.still_notice = None;
         if let Some(pending) = &self.pending {
             if let Some(lease) = pending.grant {
                 self.authority.release(lease.id);
@@ -329,10 +353,31 @@ impl Owner {
                     mut reply,
                     approval,
                     _,
-                    Ok(message @ ResultMsg::AppliedUnverified { .. }),
+                    Ok(
+                        message @ (ResultMsg::AppliedUnverified { .. }
+                        | ResultMsg::Executed { .. }
+                        | ResultMsg::Verified(_)),
+                    ),
                 ) => {
                     // The input already landed. Keep its receipt for the local
                     // caller or reviewer, but do not answer a withdrawn tool.
+                    let unverified = |receipt| ResultMsg::AppliedUnverified {
+                        receipt,
+                        reason: format!("Action executed. Verification interrupted: {interrupted}"),
+                    };
+                    let message = match message {
+                        ResultMsg::Executed { receipt, .. } => unverified(receipt),
+                        ResultMsg::Verified(evidence) => {
+                            // Verified carries the observation and elapsed time used by Host.
+                            let completed_at = Instant::now();
+                            unverified(Receipt {
+                                observation_id: evidence.observation_id,
+                                started_at: completed_at - evidence.elapsed,
+                                completed_at,
+                            })
+                        }
+                        message => message,
+                    };
                     self.record_outcome(CommandOutcome::AppliedUnverified);
                     self.last = None;
                     self.client_observation = None;
@@ -399,7 +444,9 @@ impl Owner {
 
     pub(super) fn begin_turn(&mut self) {
         if self.turn.is_none() {
+            self.still_notice = None;
             self.turn = Some(Turn {
+                still_requested: false,
                 started: Instant::now(),
                 generation_id: self.status.generation_id,
                 steps: Vec::new(),
@@ -542,6 +589,18 @@ impl Owner {
     }
 
     pub(super) fn record_work(&mut self, work: &Work) {
+        // Still exports bypass Completion::Admitted. Keep the ID the Brain
+        // can use to cancel before review replaces the last observation.
+        if let Some(pending) = &self.pending
+            && pending.pin.is_none()
+            && matches!(pending.update, Update::StillExport)
+        {
+            self.review_observation = self.dialogue.as_ref().and_then(|brain| {
+                brain
+                    .frames
+                    .visible_id(self.status.observation_id?, self.status.scene_revision)
+            });
+        }
         self.decider_calls_saved += work.decider_calls_saved;
         if let Some(step) = &mut self.active_step
             && work.location.is_some()
@@ -690,9 +749,11 @@ fn step_disposition(
         Ok(ResultMsg::Planned { .. } | ResultMsg::Block(BlockOutcome::Planned { .. })) => {
             D::Planned
         }
-        Ok(ResultMsg::Executed { .. } | ResultMsg::Block(BlockOutcome::Completed { .. })) => {
-            D::Executed
-        }
+        Ok(
+            ResultMsg::StillExported { .. }
+            | ResultMsg::Executed { .. }
+            | ResultMsg::Block(BlockOutcome::Completed { .. }),
+        ) => D::Executed,
         Ok(ResultMsg::Verified(ev)) => match ev.verdict {
             Verdict::Confirmed { .. } => D::Verified,
             Verdict::Uncertain { .. } => D::AppliedUnverified,

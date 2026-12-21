@@ -11,6 +11,10 @@ impl Tab {
     pub const ALL: [Self; 4] = [Self::Live, Self::Models, Self::Activity, Self::System];
 
     pub fn title(self, c: crate::i18n::I18nCatalog, compact: bool) -> &'static str {
+        c.text(self.title_key(compact))
+    }
+
+    pub(super) fn title_key(self, compact: bool) -> crate::i18n::MsgKey {
         use crate::i18n::MsgKey::*;
         let keys = match self {
             Self::Live => (TabLive, TabLiveCompact),
@@ -18,6 +22,6 @@ impl Tab {
             Self::Activity => (TabActivity, TabActivityCompact),
             Self::System => (TabSystem, TabSystemCompact),
         };
-        c.text(if compact { keys.1 } else { keys.0 })
+        if compact { keys.1 } else { keys.0 }
     }
 }

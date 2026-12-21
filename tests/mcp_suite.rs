@@ -5,29 +5,78 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
+    config::AppConfig,
     control::{ControlHandle, ExecutionMode, GrantOwner, SessionState},
+    daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
     desktop::{FakeDesktop, InputKind, MonitorInfo, Primitive, Rect},
-    mcp::{serve_rw, serve_rw_attached},
-    overlay::{NoopOverlay, PillState},
+    mcp::{serve_rw, serve_rw_attached, serve_rw_over_ipc},
+    overlay::{FakeOverlay, NoopOverlay, PillState},
+    telemetry::JsonlLedger,
     ui_copy::{ERR_MCP_BLOCKED, ERR_REVIEW_UNAVAILABLE},
 };
 use serde_json::{Value, json};
 use support::*;
 
 async fn exchange(control: &ControlHandle, requests: &[Value]) -> Vec<Value> {
+    frames(control, &request_lines(requests)).await
+}
+
+fn request_lines(requests: &[Value]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for request in requests {
         serde_json::to_writer(&mut bytes, request).unwrap();
         bytes.push(b'\n');
     }
-    frames(control, &bytes).await
+    bytes
 }
 
 async fn frames(control: &ControlHandle, bytes: &[u8]) -> Vec<Value> {
     let mut output = Vec::new();
     serve_rw(control.clone(), bytes, &mut output).await.unwrap();
+    parse_frames(&output)
+}
+
+fn ipc_peer(control: &ControlHandle, dir: &std::path::Path) -> (DaemonServer, Arc<LocalIpcClient>) {
+    let server = DaemonServer::new(
+        control.clone(),
+        Arc::new(FakeOverlay::new()),
+        dir.join("app.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.join("logs")).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    let endpoint = dir.join("run/mcp.sock");
+    #[cfg(windows)]
+    let endpoint =
+        std::path::PathBuf::from(format!(r"\\.\pipe\deskdive-test-{}", uuid::Uuid::new_v4()));
+    (server, Arc::new(LocalIpcClient::new(endpoint)))
+}
+
+async fn ipc_exchange(client: Arc<LocalIpcClient>, requests: &[Value]) -> Vec<Value> {
+    let mut output = Vec::new();
+    serve_rw_over_ipc(client, request_lines(requests).as_slice(), &mut output)
+        .await
+        .unwrap();
+    parse_frames(&output)
+}
+
+async fn exchange_on(control: &ControlHandle, remote: bool, requests: &[Value]) -> Vec<Value> {
+    if !remote {
+        return exchange(control, requests).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (server, client) = ipc_peer(control, dir.path());
+    let task = spawn_ipc_server(client.endpoint(), server.clone()).unwrap();
+    let replies = ipc_exchange(client, requests).await;
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
+    replies
+}
+
+fn parse_frames(output: &[u8]) -> Vec<Value> {
     assert!(output.is_empty() || output.ends_with(b"\n"));
-    std::str::from_utf8(&output)
+    std::str::from_utf8(output)
         .unwrap()
         .lines()
         .map(|line| {
@@ -55,7 +104,12 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
     assert_eq!(replies[1]["id"], 42);
-    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    let tools = &replies[1]["result"]["tools"];
+    let declarations = tools.to_string();
+    for name in ["save_screenshot", "still_export"] {
+        assert!(!declarations.contains(name), "MCP advertised {name}");
+    }
+    let tools = tools.as_array().unwrap();
     assert_eq!(tools.len(), 6);
     for name in [
         "desktop_observe",
@@ -67,11 +121,158 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
     ] {
         let tool = tools.iter().find(|item| item["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["type"], "object");
+        let properties = &tool["inputSchema"]["properties"];
+        if name == "desktop_act" {
+            assert_eq!(
+                properties["post_action"]["enum"],
+                json!(["automatic", "client_managed"])
+            );
+            assert_eq!(properties["post_action"]["default"], "automatic");
+            assert_eq!(properties["return_observation"]["default"], false);
+        } else {
+            assert!(properties.get("post_action").is_none());
+            assert!(properties.get("return_observation").is_none());
+        }
     }
 }
 
 fn call(id: i64, name: &str, arguments: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+fn point_scroll(post_action: &str, return_observation: bool) -> Value {
+    call(
+        2,
+        "desktop_act",
+        json!({
+            "action":{"scroll":{"target":{"point":{"x":0.25,"y":0.5}},"delta":1}},
+            "post_action":post_action, "return_observation":return_observation
+        }),
+    )
+}
+
+#[tokio::test]
+async fn point_feedback_is_independent_of_verification_on_both_transports() {
+    for remote in [false, true] {
+        for (policy, status) in [("automatic", "verified"), ("client_managed", "executed")] {
+            for requested in [false, true] {
+                let io = Arc::new(Harness::default());
+                let control = io.start().await;
+                let requests = [
+                    call(1, "desktop_observe", json!({})),
+                    point_scroll(policy, requested),
+                ];
+                let replies = exchange_on(&control, remote, &requests).await;
+                let result = &replies[1]["result"];
+                assert_eq!(result["isError"], false, "{}", replies[1]);
+                let content = result["content"].as_array().unwrap();
+                let data: Value =
+                    serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(data["status"], status);
+                assert!(data["timings"]["execution_ms"].is_u64());
+                if policy == "automatic" {
+                    assert_eq!(data["verdict"]["confirmed"]["reason"], "matched");
+                    assert_eq!(data["observation_id"], 2);
+                } else {
+                    assert!(data.get("verdict").is_none());
+                    assert_eq!(data["observation_id"], 1);
+                }
+                assert_eq!(io.applied.lock().unwrap().len(), 1);
+                assert_eq!(
+                    io.checks.lock().unwrap().len(),
+                    usize::from(policy == "automatic")
+                );
+                if requested {
+                    assert!(result.get("structuredContent").is_none());
+                    assert_eq!(data["observation"]["observation_id"], 2);
+                    assert_eq!(data["observation"]["bounds"]["x"], -20);
+                    assert_eq!(content.len(), 2);
+                    assert_eq!(content[1]["mimeType"], "image/jpeg");
+                    let jpeg = STANDARD
+                        .decode(content[1]["data"].as_str().unwrap())
+                        .unwrap();
+                    assert_eq!(
+                        image::load_from_memory(&jpeg)
+                            .unwrap()
+                            .to_rgb8()
+                            .dimensions(),
+                        (64, 48)
+                    );
+                } else {
+                    assert_eq!(content.len(), 1);
+                    assert_eq!(result["structuredContent"], data);
+                    assert!(data.get("observation").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_post_frame_omits_only_the_image_and_preserves_the_verdict() {
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let mut after = control.observe(Default::default()).await.unwrap();
+        // A valid raster larger than the desktop's 64 MiB frame budget.
+        after.frame = Arc::new(image::RgbaImage::new(4097, 4096));
+        io.observations.lock().unwrap().push_back(after);
+        let replies = exchange_on(&control, remote, &[point_scroll("automatic", true)]).await;
+        let result = &replies[0]["result"];
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        let data = &result["structuredContent"];
+        assert_eq!(data["status"], "verified");
+        assert_eq!(data["verdict"]["confirmed"]["reason"], "matched");
+        assert_eq!(data["observation_id"], 2);
+        assert!(data["observation_error"].is_string());
+        assert_eq!(data["retryable"], false);
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn missing_post_capture_keeps_the_receipt_and_never_retries() {
+    for remote in [false, true] {
+        for policy in ["automatic", "client_managed"] {
+            let io = Arc::new(Harness::default());
+            let control = io.start().await;
+            let before = control.observe(Default::default()).await.unwrap();
+            io.fail_capture
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let replies = exchange_on(&control, remote, &[point_scroll(policy, true)]).await;
+            let result = &replies[0]["result"];
+            let data = &result["structuredContent"];
+            assert_eq!(data["status"], "applied_unverified", "{result}");
+            assert_eq!(data["observation_id"], before.observation_id);
+            assert!(data["timings"]["execution_ms"].is_u64());
+            assert_eq!(data["retryable"], false);
+            assert!(data["observation_error"].is_string());
+            assert!(data.get("verdict").is_none());
+            assert!(data["reason"].as_str().unwrap().contains("Capture failed"));
+            assert_eq!(result["content"].as_array().unwrap().len(), 1);
+            assert_eq!(result["isError"], false);
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            assert_eq!(
+                io.trace
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|&&s| s == "observe")
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+fn semantic(id: i64, intent: &str, target: &str, expected_effect: &str) -> Value {
+    call(
+        id,
+        "desktop_act",
+        json!({"update":{"semantic_action":{
+            "intent":intent,"target":target,"expected_effect":expected_effect
+        }}}),
+    )
 }
 
 async fn attached(control: &ControlHandle, request: Value) -> Value {
@@ -81,6 +282,263 @@ async fn attached(control: &ControlHandle, request: Value) -> Value {
         .await
         .unwrap();
     serde_json::from_slice(&output).unwrap()
+}
+
+async fn assert_invalid_before_submit(requests: &[Value]) {
+    use deskdive::{
+        config::AppConfig,
+        daemon::{DaemonIpc, DaemonServer, IpcRequest, IpcResponse},
+        mcp::serve_rw_over_ipc,
+        telemetry::JsonlLedger,
+    };
+
+    // A downstream rejection would look identical to the client. Permit only status reads.
+    struct StatusOnly(DaemonServer);
+    impl DaemonIpc for StatusOnly {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            assert!(
+                matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent),
+                "unexpected dispatch: {request:?}"
+            );
+            Box::pin(async move { Ok(self.0.request(request).await) })
+        }
+    }
+
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::new(
+        control.clone(),
+        io.clone(),
+        dir.path().join("app.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.path().join("logs")).unwrap(),
+    )
+    .unwrap();
+    let ipc = Arc::new(StatusOnly(server));
+    let before = control.status().await.unwrap();
+    let scenes = io.scenes.lock().unwrap().len();
+    let replies = exchange(&control, requests).await;
+    assert_eq!(replies.len(), requests.len());
+    for (request, reply) in requests.iter().zip(replies) {
+        assert_eq!(reply["id"], request["id"]);
+        assert_eq!(reply["error"]["code"], -32602, "{request} -> {reply}");
+        let mut out = Vec::new();
+        serve_rw_over_ipc(ipc.clone(), format!("{request}\n").as_bytes(), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), reply);
+    }
+    assert_eq!(control.status().await.unwrap(), before);
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(io.goals.lock().unwrap().is_empty());
+    assert!(!io.trace.lock().unwrap().contains(&"observe"));
+    assert_eq!(io.scenes.lock().unwrap().len(), scenes);
+}
+
+#[tokio::test]
+async fn mcp_rejects_invalid_actions_before_submission() {
+    let target = json!({"point":{"x":0.0,"y":1.0}});
+    let scroll = |delta| json!({"scroll":{"target":target,"delta":delta}});
+    let mut requests = Vec::new();
+    for action in [
+        scroll(0),
+        scroll(-21),
+        scroll(21),
+        json!({"click":{"target":target,"button":"left","count":0}}),
+        json!({"move":{"target":{"point":{"x":-0.01,"y":0.5}}}}),
+        json!({"move":{"target":{"point":{"x":0.5,"y":1.01}}}}),
+        json!({"key":{"chord":[]}}),
+    ] {
+        for args in [
+            json!({"action":action}),
+            json!({"update":{"ready":action}}),
+            json!({"action":action, "post_action":"client_managed"}),
+            json!({"update":{"ready":action}, "return_observation":true}),
+        ] {
+            requests.push(call(requests.len() as i64, "desktop_act", args));
+        }
+    }
+    assert_invalid_before_submit(&requests).await;
+}
+
+#[tokio::test]
+async fn non_default_options_are_only_for_mcp_point_moves_clicks_and_scrolls() {
+    let point = json!({"point":{"x":0.25,"y":0.5}});
+    let movement = json!({"move":{"target":point}});
+    let mut requests = vec![
+        call(
+            1,
+            "desktop_act",
+            json!({"action":movement, "post_action":"fast"}),
+        ),
+        call(
+            2,
+            "desktop_act",
+            json!({"action":movement, "return_observation":null}),
+        ),
+        call(
+            3,
+            "overlay_annotate",
+            json!({"shapes":[], "return_observation":true}),
+        ),
+        call(
+            4,
+            "desktop_observe",
+            json!({"post_action":"client_managed"}),
+        ),
+    ];
+    for update in [
+        json!({"ready":{"move":{"target":{"query":"File"}}}}),
+        json!({"ready":{"text":"type"}}),
+        json!({"ready":{"drag":{"from":point,"to":point}}}),
+        json!({"block":[{"type_text":{"text":"one"}},{"type_text":{"text":"two"}}]}),
+        json!({"semantic_action":{"intent":"launch_app","target":"Notes","expected_effect":"opened"}}),
+    ] {
+        requests.push(call(
+            requests.len() as i64 + 1,
+            "desktop_act",
+            json!({"update":update, "post_action":"client_managed"}),
+        ));
+        requests.push(call(
+            requests.len() as i64 + 1,
+            "desktop_act",
+            json!({"update":update, "return_observation":true}),
+        ));
+    }
+    assert_invalid_before_submit(&requests).await;
+}
+
+#[tokio::test]
+async fn a_returned_post_frame_is_the_next_implicit_action_target() {
+    let target = json!({"point":{"x":0.25,"y":0.5}});
+    let requests = [
+        call(1, "desktop_observe", json!({})),
+        call(
+            2,
+            "desktop_act",
+            json!({
+                "update":{"ready":{"move":{"target":target}}}, "return_observation":true
+            }),
+        ),
+        call(
+            3,
+            "desktop_act",
+            json!({
+                "action":{"click":{"target":target,"button":"left","count":1}}, "post_action":"client_managed"
+            }),
+        ),
+    ];
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        let replies = exchange_on(&control, remote, &requests).await;
+        let meta: Value =
+            serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let id = meta["observation"]["observation_id"].as_u64().unwrap();
+        assert_eq!(id, 2);
+        let click = &replies[2]["result"]["structuredContent"];
+        assert_eq!(click["status"], "executed", "{click}");
+        assert_eq!(click["observation_id"], id);
+        assert_eq!(io.applied.lock().unwrap()[1].0, id);
+    }
+}
+
+#[tokio::test]
+async fn mcp_rejects_blank_semantic_fields_before_submission() {
+    assert_invalid_before_submit(&[
+        semantic(1, "  ", "Notes", "focused"),
+        semantic(2, "focus_window", "\t", "focused"),
+        semantic(3, "focus_window", "Notes", "\n"),
+        semantic(4, "clipboard_paste", "", " "),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn mcp_rejects_malformed_shapes_before_submission() {
+    let point = json!({"x":0.5,"y":0.5});
+    let first = json!({"label":{"at":point,"text":"valid"}});
+    let mut requests = Vec::new();
+    for shape in [
+        json!({"circle":{"center":point,"radius_px":0}}),
+        json!({"box":{"bounds":{"x":0,"y":0,"width":0,"height":10}}}),
+        json!({"arrow":{"from":point,"to":{"x":1.1,"y":0.5}}}),
+        json!({"label":{"at":point,"text":" "}}),
+        json!({"circle":{"center":point}}),
+    ] {
+        requests.push(call(
+            requests.len() as i64,
+            "desktop_act",
+            json!({"action":shape}),
+        ));
+        requests.push(call(
+            requests.len() as i64,
+            "overlay_annotate",
+            json!({"shapes":[first,shape]}),
+        ));
+    }
+    assert_invalid_before_submit(&requests).await;
+}
+
+#[tokio::test]
+async fn mcp_accepts_scroll_limits_edge_points_and_empty_clipboard_target() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = config();
+    cfg.execution_mode = ExecutionMode::DryRun;
+    let control = io.start_with_config(cfg).await;
+    let target = json!({"point":{"x":0.0,"y":1.0}});
+    let scroll = |id, delta| {
+        let action = json!({"scroll":{"target":target,"delta":delta}});
+        call(id, "desktop_act", json!({"action":action}))
+    };
+    let requests = [
+        scroll(1, -20),
+        scroll(2, -1),
+        scroll(3, 1),
+        scroll(4, 20),
+        semantic(5, "clipboard_paste", "", "pasted"),
+    ];
+    let replies = exchange(&control, &requests).await;
+    assert_eq!(replies.len(), requests.len());
+    for reply in replies {
+        assert_eq!(
+            reply["result"]["structuredContent"]["status"], "planned",
+            "{reply}"
+        );
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_rejects_still_export_before_submission() {
+    for name in ["save_screenshot", "still_export"] {
+        let step = json!({(name):{}});
+        let block = json!({"block":[{"type_text":{"text":"first"}},step]});
+        let padded = format!(" {} ", name.to_ascii_uppercase());
+        assert_invalid_before_submit(&[
+            call(1, name, json!({})),
+            call(2, "desktop_act", json!({"action":name})),
+            call(3, "desktop_act", json!({"action":step})),
+            call(4, "desktop_act", json!({"update":name})),
+            call(5, "desktop_act", json!({"update":step})),
+            call(6, "desktop_act", json!({"update":{"ready":step}})),
+            call(7, "desktop_act", json!({"update":{"block":[name]}})),
+            call(8, "desktop_act", json!({"update":block})),
+            call(
+                9,
+                "desktop_act",
+                json!({"action":{"text":"first"}, (name):{}}),
+            ),
+            semantic(10, name, "screen", "saved"),
+            semantic(11, &padded, "screen", "saved"),
+        ])
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -158,25 +616,36 @@ async fn attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_
 #[tokio::test]
 async fn attached_mcp_keeps_the_grant_through_local_review_and_execution_after_disconnect() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
-    let review = attached(
-        &control,
-        call(
-            1,
-            "desktop_act",
-            json!({"action":{"key":{"chord":["Delete"]}}}),
-        ),
-    )
-    .await;
+    let mut cfg = config();
+    cfg.execution_mode = ExecutionMode::StepConfirm;
+    let control = io.start_with_config(cfg).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, client) = ipc_peer(&control, dir.path());
+    let task = spawn_ipc_server(client.endpoint(), server.clone()).unwrap();
+    // Each exchange closes its own MCP transport and drops its IpcHost.
+    let review = ipc_exchange(client.clone(), &[point_scroll("client_managed", true)])
+        .await
+        .remove(0);
     let data = &review["result"]["structuredContent"];
     assert_eq!(data["status"], "reviewing");
+    assert_eq!(review["result"]["content"].as_array().unwrap().len(), 1);
+    assert!(data.get("observation_error").is_none());
+    assert!(io.applied.lock().unwrap().is_empty());
     let id = data["review_id"].as_u64().unwrap();
     assert_eq!(
         control.status().await.unwrap().grant_owner,
         Some(GrantOwner::Mcp)
     );
-    let resume = attached(&control, call(2, "session_resume", json!({}))).await;
-    assert_blocked(&resume, "reviewing");
+    let replies = ipc_exchange(
+        client,
+        &[
+            call(3, "session_resume", json!({})),
+            call(4, "confirm_review", json!({"review_id":id})),
+        ],
+    )
+    .await;
+    assert_blocked(&replies[0], "reviewing");
+    assert_eq!(replies[1]["error"]["code"], -32602);
     assert_eq!(control.status().await.unwrap().review_id, Some(id));
 
     let hold = io.actuator.lock().await;
@@ -198,9 +667,17 @@ async fn attached_mcp_keeps_the_grant_through_local_review_and_execution_after_d
         Some(GrantOwner::Mcp)
     );
     drop(hold);
-    let (review_id, outcome) = outcomes.recv().await.unwrap();
+    let (review_id, outcome) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(review_id, id);
-    outcome.unwrap();
+    assert!(matches!(
+        outcome.unwrap(),
+        deskdive::control::ResultMsg::Executed { .. }
+    ));
+    assert!(io.checks.lock().unwrap().is_empty());
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while control.status().await.unwrap().grant_owner.is_some() {
@@ -209,6 +686,8 @@ async fn attached_mcp_keeps_the_grant_through_local_review_and_execution_after_d
     })
     .await
     .unwrap();
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -539,7 +1018,7 @@ async fn mcp_delete_requires_local_review_no_tool_can_confirm_or_bypass_it() {
     assert_eq!(
         *io.applied.lock().unwrap(),
         [(
-            2,
+            3,
             Primitive::Key {
                 chord: vec!["Delete".into()]
             }
@@ -1085,4 +1564,55 @@ async fn pointer_actions_map_a_point_in_the_observed_monitor_frame() {
     let after_click = pointer().await;
     assert_eq!(after_click, (100, 50), "click maps on monitor A");
     assert_eq!(after_move, after_click, "move and click map the same point");
+}
+
+#[tokio::test]
+async fn mcp_rejects_return_observation_after_cropped_observe_until_full_observe() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let target = json!({"point":{"x":0.25,"y":0.5}});
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                1,
+                "desktop_observe",
+                json!({"roi":{"x":0,"y":10,"width":40,"height":20}}),
+            ),
+            call(
+                2,
+                "desktop_act",
+                json!({"action":{"move":{"target":target}},"return_observation":true}),
+            ),
+            call(3, "desktop_observe", json!({})),
+            call(
+                4,
+                "desktop_act",
+                json!({"action":{"move":{"target":target}},"return_observation":true}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[0]["result"]["content"][1]["mimeType"], "image/jpeg",
+        "{}",
+        replies[0]
+    );
+    assert_eq!(
+        replies[1]["error"],
+        json!({
+            "code": -32602,
+            "message": "After a crop, omit return_observation and use desktop_observe with roi.",
+        })
+    );
+    assert!(replies[2]["result"]["content"][1]["mimeType"] == "image/jpeg");
+    assert_eq!(
+        replies[3]["result"]["content"][1]["mimeType"], "image/jpeg",
+        "{}",
+        replies[3]
+    );
+    let meta: Value =
+        serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["status"], "executed");
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
 }

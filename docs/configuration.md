@@ -76,23 +76,32 @@ Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you exp
 
 Under `[control]`:
 - `execution_mode`:
-  - `"standard"` (default): runs routine actions directly and pauses risky actions at the local `Confirm` card.
-  - `"confirm_all"`: asks for local confirmation before every action.
-  - `"dry_run"`: plans and reports actions without touching the desktop (`executed = false`).
+  - `"standard"` (default) runs routine actions directly and pauses risky actions at the local `Confirm` card.
+  - `"step_confirm"` requires local confirmation before each desktop action and each still export.
+  - `"dry_run"` plans and reports actions without touching the desktop (`executed = false`).
+  - `"guide"` provides guidance without desktop input.
 - `pacing`:
   - `"quick"`: minimal pause before clicking.
   - `"standard"` (default): balanced human-readable motion.
   - `"calm"`: adds a `300 ms` pre-click guard; any user pointer movement past the guard threshold (`3 px` observed on 2x macOS M4) cancels the click cleanly.
+- `unknown_text_focus`: `"block"` (default) or `"confirm"`. On macOS, `"confirm"` allows a named single-operation approval prompt only when both accessibility queries return `kAXErrorNoValue` (`-25212`) for the same stable foreground application and window. Secure input, secure fields, and query errors always block.
+- `interrupt_on_external_input`: `false` by default. When enabled, external injected input may pause or trigger double-Escape, never approve confirmations, send F8 pointing, or restore monitor health.
+- `wayland_monitor`: `false` by default. Enables opt-in read-only evdev monitoring for physical interruption tracking on Linux Wayland.
+- `wayland_restore_token`: `false` by default. Permits storing only the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen. Grants no input or approval rights.
 
 Under `[ui]`:
-- `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`
-- `hud_style`: `"pill"`, `"companion"`, `"tray_only"`
-- `hud_anchor`: `"top_left"`, `"top_right"`, `"middle_left"`, `"middle_right"`, `"bottom_left"`, `"bottom_right"`
+- `locale`: `"en"`, `"zh-cn"`, `"ja"`, `"ko"`, `"es"`, `"pt-br"`, `"ru"`, `"de"`
+- `hud_style`: `"pill"`, `"companion"`, `"tray-only"`
+- `hud_anchor`: `"top-left"`, `"top-right"`, `"middle-left"`, `"middle-right"`, `"bottom-left"`, `"bottom-right"`
 - `hud_scale`: `0.5` to `3.0`
+- `share_annotations`: `false` by default. On Windows, allows only the separate non-interactive passive annotation layer to be shared when display affinity exclusion is effective. Pill, Panel, Canvas, Confirm, review previews, and REC remain excluded.
 
-These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`.
+Under `[screenshots]`:
+- Still Export is off by default. Set `dir` to a local directory to let the Brain request `save_screenshot` in `"standard"` or `"step_confirm"`. Each save shows a local notice. In `"step_confirm"`, you must approve each save. At most one original pre-action or reviewed frame can be saved per turn. File paths and image bytes stay out of model feedback and memory.
 
-## Optional local recording, watch, EOT, and provider timeouts
+These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`. Changing `[control]` opt-ins or `[screenshots]` directories applies to new sessions or after restarting the daemon.
+
+## Optional local recording, watch, EOT, and provider metadata
 
 - `[recording]` (human-initiated only via CLI/TUI/popover; never exposed to AI models or MCP):
   - `output_dir`: target directory for finalized MP4 files (defaults to `~/.config/deskdive/recordings`).
@@ -102,15 +111,21 @@ These preferences can be changed persistently in `deskdive ui` (`4 System`) or b
   - `enabled`: `false` by default; `interval_ms` (default `2000`), `allow_remote` (`false`), optional `max_calls`, optional `condition`.
 - `[control.speech_eot]` (optional external HTTP end-of-turn sidecar):
   - `enabled`: `false` by default; optional `endpoint`, `timeout_ms`, and `threshold` (`0.0` to `1.0`).
-- Per-provider `[providers.<name>]` fields: optional `timeout_secs` (must be `>= 1`), `vision_max_edge` and `vision_detail` (`auto`, `low`, `high` or `original`; Gemini Live maps `low`/`high` to `mediaResolution`, which trades image tokens for detail).
+- Per-provider `[providers.<name>]` fields:
+  - `timeout_secs`: optional positive integer (`>= 1`).
+  - `vision_max_edge`: optional positive pixel limit (`>= 1`); HTTP Brain defaults to `1280` without upscaling.
+  - `vision_detail`: optional image detail (`auto`, `low`, `high`, or `original`); Gemini Live maps `low`/`high` to `mediaResolution`, which trades image tokens for detail.
+  - `http_headers`: optional map of non-secret public HTTP headers sent on HTTP model and transcription requests only (never sent on proxy handshakes or WebSocket upgrades).
+  - `transcription_language`: optional BCP 47 tag sent only on Speech transcription requests (including non-streaming retries), independent of `[ui] locale`.
+- Ollama Cloud credentials: only HTTPS requests targeting `ollama.com` resolve the default Ollama Cloud API key; HTTP, localhost, custom endpoints, and lookalike hostnames never receive a default cloud key unless `api_key_env` or `credential_name` is set explicitly.
 
 ## Network proxies
 
-Model HTTP requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, including `http://`, `https://` and `socks5://` / `socks5h://` proxies. WebSocket model connections connect directly without env proxies. Connectivity probes used by `doctor` and `provider test` stay direct.
+Model HTTP requests and WebSocket upgrades honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, supporting `http://` CONNECT tunnels and `socks5://` / `socks5h://` proxies. Unsupported proxy schemes fail cleanly without leaking credentials. Provider-configured `http_headers` are never attached to proxy handshakes or WebSocket upgrade requests. Connectivity probes used by `doctor` and `provider test` stay direct without auth headers.
 
 ## Upgrading from v0.3
 
-Existing `v0.3` configs (`[profiles.*]` + string `[routing]`) continue to load automatically in `v0.4.1`. To convert your file to `version = 1` cleanly:
+Existing `v0.3` configs (`[profiles.*]` + string `[routing]`) continue to load automatically in `v0.4.2`. To convert your file to `version = 1` cleanly:
 
 ```sh
 # Preview the exact unified diff without modifying anything

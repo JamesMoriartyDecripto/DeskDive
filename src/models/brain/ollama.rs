@@ -11,7 +11,7 @@ use super::{
 
 /// Map the profile's thinking flags to Ollama's native `think` field.
 /// `thinking = false` wins; otherwise `reasoning_effort` selects a level.
-pub(super) fn think(profile: &ProfileConfig) -> Result<Option<Value>, ModelError> {
+pub(in crate::models) fn think(profile: &ProfileConfig) -> Result<Option<Value>, ModelError> {
     if profile.thinking == Some(false) {
         return Ok(Some(json!(false)));
     }

@@ -1,7 +1,7 @@
 //! End-to-end DashScope wire tests over loopback.
 use deskdive::{
-    control::{Action, BlockOutcome, ExecutionMode, ResultMsg, Update},
-    desktop::{Observation, Rect},
+    control::{Action, BlockOutcome, ExecutionMode, PointingCue, ResultMsg, Update},
+    desktop::{NormPoint, Observation, Rect},
     frame::FrameDelivery,
     models::{
         Brain, BrainEvent, BrainInput, BudgetGuard, Ctx, ModelError, ProfileConfig,
@@ -129,26 +129,28 @@ impl Client {
         self.offer_frame(9, image::Rgba([0; 4]));
     }
 
-    fn offer_frame(&self, observation_id: u64, pixel: image::Rgba<u8>) {
+    fn offer_frame(&self, observation_id: u64, pixel: image::Rgba<u8>) -> Observation {
+        let observation = Observation {
+            observation_id,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            frame: Arc::new(image::RgbaImage::from_pixel(64, 64, pixel)),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        };
         self.input
             .unbounded_send(BrainInput::Observation {
-                observation: Observation {
-                    observation_id,
-                    captured_at: Instant::now(),
-                    bounds: Rect {
-                        x: 0,
-                        y: 0,
-                        width: 64,
-                        height: 64,
-                    },
-                    frame: Arc::new(image::RgbaImage::from_pixel(64, 64, pixel)),
-                    monitors: vec![],
-                    active_window: None,
-                    pointer: None,
-                },
+                observation: observation.clone(),
                 scene_revision: 3,
             })
             .unwrap();
+        observation
     }
 
     async fn next(&mut self) -> BrainEvent {
@@ -172,6 +174,79 @@ impl Client {
         }
     }
 }
+
+#[tokio::test]
+async fn dashscope_pointing_respects_audio_order_and_retires_with_the_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = Client::open(&listener, ExecutionMode::Standard);
+    let (mut ws, _) = handshake(&listener).await;
+    let epoch = client.epoch().await;
+    let source = client.offer_frame(9, image::Rgba([25, 30, 35, 255]));
+    let original = source.frame.as_raw().clone();
+    let receipt = BrainEvent::FrameDelivery {
+        epoch,
+        delivery: FrameDelivery::Sent(9),
+    };
+    let input = client.input.clone();
+    let point = |position| {
+        input
+            .unbounded_send(BrainInput::Pointing {
+                epoch,
+                observation: source.clone(),
+                scene_revision: 3,
+                cue: PointingCue {
+                    observation_id: 9,
+                    point: position,
+                },
+            })
+            .unwrap();
+    };
+    let start = Some(NormPoint { x: 0.25, y: 0.5 });
+    point(start);
+    input
+        .unbounded_send(BrainInput::Audio(vec![1; 320]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    let clean = read(&mut ws).await;
+    assert_eq!(clean["type"], "input_image_buffer.append");
+    assert_eq!(client.next().await, receipt);
+    point(start);
+    let first = read(&mut ws).await;
+    assert_eq!(first["type"], clean["type"]);
+    assert_ne!(first["image"], clean["image"]);
+    assert_eq!(client.next().await, receipt);
+    point(Some(NormPoint { x: 0.75, y: 0.5 }));
+    point(None);
+    let moved = read(&mut ws).await;
+    assert_eq!(moved["type"], clean["type"]);
+    assert_ne!(moved["image"], first["image"]);
+    assert_ne!(moved["image"], clean["image"]);
+    assert_eq!(read(&mut ws).await, clean);
+    assert_eq!(client.next().await, receipt);
+    assert_eq!(client.next().await, receipt);
+    assert_eq!(source.frame.as_raw(), &original);
+
+    send(
+        &mut ws,
+        json!({"type":"response.done","response":{"id":"done","status":"completed"}}),
+    )
+    .await;
+    assert_eq!(client.next().await, BrainEvent::Finished);
+    // The next utterance reuses the same socket, never the retired pointer.
+    point(start);
+    point(None);
+    input
+        .unbounded_send(BrainInput::Audio(vec![2; 320]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.brain.usage().images_sent, 4);
+}
+
 #[tokio::test]
 async fn dashscope_waits_for_microphone_and_commits_only_sent_images() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -419,6 +494,7 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
         "text",
         "audio",
         "video",
+        "pointing",
         "speech",
         "eof",
     ] {
@@ -428,18 +504,32 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
         let budget = BudgetGuard::new(move || meter.load(Ordering::SeqCst));
         let mut client = Client::with_budget(&listener, ExecutionMode::Guide, Some(budget));
         let (mut ws, _) = handshake(&listener).await;
-        client.epoch().await;
+        let epoch = client.epoch().await;
         if request == "result" {
             send(&mut ws, json!({"type":"response.function_call_arguments.done","call_id":"check","name":"observe","arguments":"{}"})).await;
             assert!(matches!(client.next().await, BrainEvent::Update { .. }));
         }
-        if matches!(request, "speech" | "eof" | "video") {
+        if matches!(request, "speech" | "eof" | "video" | "pointing") {
             client
                 .input
                 .unbounded_send(BrainInput::Audio(vec![1, -1]))
                 .unwrap();
             assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
         }
+        let source = if request == "pointing" {
+            let observation = client.offer_frame(9, image::Rgba([0; 4]));
+            assert_eq!(read(&mut ws).await["type"], "input_image_buffer.append");
+            assert_eq!(
+                client.next().await,
+                BrainEvent::FrameDelivery {
+                    epoch,
+                    delivery: FrameDelivery::Sent(9),
+                }
+            );
+            Some(observation)
+        } else {
+            None
+        };
         spent.store(true, Ordering::SeqCst);
         match request {
             "result" => client.input.unbounded_send(BrainInput::ToolResult {
@@ -450,6 +540,10 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
             "text" => client.input.unbounded_send(BrainInput::Text("new request".into())).unwrap(),
             "audio" => client.input.unbounded_send(BrainInput::Audio(vec![1, -1])).unwrap(),
             "video" => client.offer_screen(),
+            "pointing" => client.input.unbounded_send(BrainInput::Pointing {
+                epoch, observation: source.unwrap(), scene_revision: 3,
+                cue: PointingCue { observation_id: 9, point: Some(NormPoint { x: 0.5, y: 0.5 }) },
+            }).unwrap(),
             "speech" => send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await,
             "eof" => client.input.close_channel(),
             _ => unreachable!(),
@@ -464,6 +558,10 @@ async fn spending_limit_blocks_tool_results_corrections_and_response_creation() 
             "{request}"
         );
         assert_eq!(client.brain.usage().retries, 0);
+        assert_eq!(
+            client.brain.usage().images_sent,
+            u64::from(request == "pointing")
+        );
     }
 }
 

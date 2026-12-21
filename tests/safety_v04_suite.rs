@@ -1,3 +1,5 @@
+#[path = "../src/desktop/macos/protected.rs"]
+mod protected;
 #[path = "control_support.rs"]
 pub mod support;
 
@@ -27,6 +29,7 @@ struct Desktop {
     bounds_queue: Mutex<std::collections::VecDeque<Rect>>,
     display_layout: Mutex<Vec<MonitorInfo>>,
     focus: Option<(&'static str, &'static str, Option<bool>)>,
+    entry: Option<TextEntryEvidence>,
     keyboard: bool,
 }
 
@@ -40,10 +43,15 @@ impl DesktopBackend for Desktop {
             .unwrap_or_else(|| self.io.events())
     }
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            keyboard_confirmation: self.keyboard,
-            ..self.io.capabilities()
+        let mut caps = self.io.capabilities();
+        caps.keyboard_confirmation = self.keyboard;
+        if self.entry.is_some() {
+            caps.intervention.as_mut().unwrap().source = InterventionSource::QuartzEventTap;
         }
+        caps
+    }
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        Box::pin(async { Ok(self.entry.clone().unwrap_or(TextEntryEvidence::Unavailable)) })
     }
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         self.requests.lock().unwrap().push(request.clone());
@@ -77,9 +85,17 @@ impl DesktopBackend for Desktop {
 
 impl Desktop {
     async fn start(self: &Arc<Self>, decider: Arc<dyn Decider>) -> ControlHandle {
+        self.start_with(config(), decider).await
+    }
+
+    async fn start_with(
+        self: &Arc<Self>,
+        config: ControlConfig,
+        decider: Arc<dyn Decider>,
+    ) -> ControlHandle {
         let io = &self.io;
         start_control(
-            config(),
+            config,
             self.clone(),
             io.clone(),
             None,
@@ -125,6 +141,173 @@ async fn review(control: &ControlHandle, update: Update) -> u64 {
     let status = control.status().await.unwrap();
     assert_eq!(status.state, SessionState::Reviewing);
     status.review_id.unwrap()
+}
+
+fn text_inputs() -> [Update; 5] {
+    let paste = |target: &str| Update::SemanticAction {
+        intent: "clipboard_paste".into(),
+        target: target.into(),
+        expected_effect: "inserted".into(),
+    };
+    [
+        Update::Ready(Action::Text("draft".into())),
+        press("a"),
+        Update::Ready(Action::Key {
+            chord: vec!["Meta".into(), "v".into()],
+        }),
+        paste(""),
+        paste("draft"),
+    ]
+}
+
+fn focus_evidence(
+    window_id: u32,
+    system: Result<Option<i32>, protected::ProtectedEntryReason>,
+    app: Result<Option<i32>, protected::ProtectedEntryReason>,
+) -> TextEntryEvidence {
+    let foreground = || protected::Foreground {
+        pid: 12,
+        application: "Editor".into(),
+        window_id,
+        window: 7,
+    };
+    protected::merge_focus(foreground(), system, app, foreground())
+}
+
+fn missing_focus(window_id: u32) -> TextEntryEvidence {
+    let missing = protected::ax_attribute(-25212, None);
+    focus_evidence(window_id, missing, missing)
+}
+
+async fn entry_control(
+    entry: TextEntryEvidence,
+    cfg: ControlConfig,
+) -> (Arc<Harness>, ControlHandle) {
+    let desktop = Arc::new(Desktop {
+        entry: Some(entry),
+        ..Default::default()
+    });
+    desktop.io.window.store(42, Ordering::Relaxed);
+    let control = desktop.start_with(cfg, Arc::new(NoopDecider)).await;
+    (desktop.io.clone(), control)
+}
+
+#[tokio::test]
+async fn unknown_focus_blocks_text_printable_keys_and_paste_by_default() {
+    let (io, control) = entry_control(missing_focus(42), config()).await;
+    for update in text_inputs() {
+        let result = submit(&control, update).await;
+        assert!(matches!(result, ResultMsg::Failed(_)), "{result:?}");
+        assert_eq!(control.status().await.unwrap().review_id, None);
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn guide_and_dry_run_never_actuate_or_offer_unknown_focus_confirmation() {
+    for mode in [ExecutionMode::Guide, ExecutionMode::DryRun] {
+        let cfg = ControlConfig {
+            execution_mode: mode,
+            unknown_text_focus: UnknownTextFocus::Confirm,
+            ..config()
+        };
+        let (io, control) = entry_control(missing_focus(42), cfg).await;
+        let pointer = Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+        });
+        for update in text_inputs().into_iter().chain([press("Escape"), pointer]) {
+            let result = submit(&control, update).await;
+            assert!(matches!(
+                (mode, result),
+                (ExecutionMode::Guide, ResultMsg::Failed(_))
+                    | (ExecutionMode::DryRun, ResultMsg::Planned { .. })
+            ));
+            assert_eq!(control.status().await.unwrap().review_id, None);
+        }
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn only_dual_ax_no_value_can_offer_a_named_review() {
+    use protected::{ax_attribute, check_roles, check_trust};
+    let cfg = ControlConfig {
+        unknown_text_focus: UnknownTextFocus::Confirm,
+        ..config()
+    };
+    let missing = ax_attribute(-25212, None);
+    let secure = Some("AXSecureTextField");
+    for other in [
+        ax_attribute(-25205, None),
+        ax_attribute(-25204, None),
+        ax_attribute(0, None),
+        ax_attribute(-25212, Some(7)),
+        ax_attribute(0, Some(7)),
+        Err(check_trust(true, true).unwrap_err()),
+        Err(check_trust(false, false).unwrap_err()),
+        Err(check_roles(secure, Ok(None)).unwrap_err()),
+        Err(check_roles(Some("AXTextField"), Ok(secure)).unwrap_err()),
+    ] {
+        for evidence in [
+            focus_evidence(42, missing, other),
+            focus_evidence(42, other, missing),
+        ] {
+            let (io, control) = entry_control(evidence, cfg.clone()).await;
+            let result = submit(&control, press("x")).await;
+            assert!(matches!(result, ResultMsg::Failed(_)), "{other:?}");
+            assert_eq!(control.status().await.unwrap().review_id, None);
+            assert!(io.applied.lock().unwrap().is_empty());
+        }
+    }
+    let (io, control) = entry_control(missing_focus(42), cfg).await;
+    review(&control, press("x")).await;
+    let details = io.last_review().details;
+    assert_eq!(details.application.as_deref(), Some("Editor"));
+    assert_eq!(
+        details.action,
+        deskdive::overlay::ReviewAction::Text { characters: 1 }
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn reviewed_text_rechecks_each_character_and_revokes_on_first_change() {
+    use TextEntryEvidence::*;
+    let paste = || async {
+        protected::before_key_down(
+            "V",
+            &["Meta".into()],
+            &Default::default(),
+            &Default::default(),
+            || missing_focus(42),
+        )
+        .await
+    };
+    for change in [missing_focus(43), Clear, Protected, Unavailable] {
+        let mut probes = [missing_focus(42), change, missing_focus(42)].into_iter();
+        let mut posted = String::new();
+        protected::with_reviewed_focus(missing_focus(42), async {
+            let result = protected::type_text(
+                "🎵bc",
+                || std::future::ready(Ok(probes.next().unwrap())),
+                |ch| {
+                    posted.push(ch);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(posted, "🎵");
+            assert_eq!(probes.len(), 1);
+            assert!(paste().await.is_err());
+        })
+        .await;
+    }
+    protected::with_reviewed_focus(missing_focus(42), async {
+        paste().await.unwrap();
+    })
+    .await;
+    assert!(paste().await.is_err());
 }
 
 async fn stall(
@@ -529,9 +712,9 @@ async fn review_and_confirmation_ignore_cached_pixels_and_mcp_capture_options() 
     ));
     assert_eq!(
         *desktop.requests.lock().unwrap(),
-        [mcp, config().capture, config().capture]
+        [mcp, config().capture, config().capture, config().capture]
     );
-    assert_eq!(desktop.io.applied.lock().unwrap()[0].0, 3);
+    assert_eq!(desktop.io.applied.lock().unwrap()[0].0, 4);
 }
 
 #[tokio::test]
@@ -998,7 +1181,7 @@ async fn selected_monitor_survives_risk_capture_preview_and_confirmation() {
     ));
     let requests = desktop.requests.lock().unwrap();
     assert_eq!(requests[0], client);
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
     assert!(requests[1..].iter().all(|r| *r == selected));
 }
 

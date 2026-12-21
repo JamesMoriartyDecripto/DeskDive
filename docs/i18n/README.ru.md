@@ -24,7 +24,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1"><img alt="Release v0.4.1" src="https://img.shields.io/badge/release-v0.4.1-D94E28?style=flat-square"></a>
+  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.2"><img alt="Release v0.4.2" src="https://img.shields.io/badge/release-v0.4.2-D94E28?style=flat-square"></a>
   <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="../../skills/deskdive/SKILL.md"><img alt="Works with Claude Code, Codex, OpenCode, Cursor" src="https://img.shields.io/badge/works%20with-Claude%20Code%20|%20Codex%20|%20OpenCode%20|%20Cursor-111214?style=flat-square"></a>
@@ -68,17 +68,17 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 Официальные готовые бинарники и файл `SHA256SUMS` публикуются только в [GitHub Releases](https://github.com/lymvista/DeskDive/releases) и индексируются на [lymvista.github.io/DeskDive/ru/](https://lymvista.github.io/DeskDive/ru/). Сторонние сайты загрузок и пакеты сообщества не аффилированы с проектом и могут содержать устаревшие версии; проверяйте архивы по `SHA256SUMS` перед запуском.
 
 <details>
-<summary>Прямые загрузки релиза v0.4.1 и заметки для первого запуска</summary>
+<summary>Прямые загрузки релиза v0.4.2 и заметки для первого запуска</summary>
 
 | Платформа | Архив (`SHA256SUMS` рядом) | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: бинарники пока не имеют подписи Authenticode. Сверьте хэш по [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS) и при предупреждении SmartScreen нажмите **Подробнее -> Выполнить в любом случае**.
+- **Windows**: бинарники пока не имеют подписи Authenticode. Сверьте хэш по [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS) и при предупреждении SmartScreen нажмите **Подробнее -> Выполнить в любом случае**.
 - **macOS**: после проверки `SHA256SUMS` снимите карантин (`xattr -d com.apple.quarantine "$(command -v deskdive)"`) и выдайте разрешения Screen Recording и Accessibility. См. [docs/macos.md](../../docs/macos.md).
 - **Linux X11 / Wayland**: релизные архивы включают `--features wayland` и собраны под `GLIBC 2.39` (Ubuntu 24.04). Пользователям KDE Plasma следует один раз выполнить `deskdive register`. См. [docs/wayland.md](../../docs/wayland.md).
 
@@ -90,7 +90,7 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 
 | Режим | Команда запуска | Описание |
 | --- | --- | --- |
-| **Автономный** | `deskdive ui`<br>`deskdive run --text-only` | Мастер настройки из 3 шагов, 7 языков интерфейса (включая русский), консольный интерфейс из 4 экранов (`Live`, `Models`, `Activity`, `System`), опциональная локальная запись экрана, голосовые и текстовые сессии. |
+| **Автономный** | `deskdive ui`<br>`deskdive run --text-only` | Мастер настройки из 3 шагов, 8 языков интерфейса (включая немецкий и русский), консольный интерфейс из 4 экранов (`Live`, `Models`, `Activity`, `System`), опциональная локальная запись экрана, голосовые и текстовые сессии. |
 | **MCP для агентов** | `deskdive connect claude-code`<br><sub>Также: `codex`, `opencode`, `cursor`, `antigravity`</sub> | Регистрирует `deskdive mcp` без изменения текущих провайдеров (6 инструментов: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). |
 | **CLI и локальный ACP** | `deskdive doctor --json`<br>`deskdive uplink list` | 19 команд с `--json` (`provider`, `credential`, `daemon`, `session`, `record`, `memory`, `usage`, `history`) и локальные ACP-каналы для `qwen`, `gemini`, `claude-agent-acp`, `codex-acp` и `qodercli`. |
 
@@ -132,7 +132,7 @@ DeskDive разделен на четыре слоя: точки входа (`ui
 | **Модели** | Любая модель на 5 заменяемых ролях | Только модели OpenAI |
 | **Платформы** | Linux (X11 и Wayland), macOS, Windows | Приложение ChatGPT для macOS и Windows (без Linux) |
 | **Поставка и стоимость** | Один бинарник ~10–14 MB; $0 локально или свои ключи | ChatGPT Pro (`$100–$500/мес`) или Business Premium (`$125/мес`); акция Plus / Business Standard 1 ч/нед до 2 января 2027 |
-| **Интерфейсы** | TUI (7 языков), CLI из 19 команд (`--json`), MCP, локальный ACP | Потребительский графический клиент |
+| **Интерфейсы** | TUI (8 языков), CLI из 19 команд (`--json`), MCP, локальный ACP | Потребительский графический клиент |
 
 *Данные сравнения актуальны на 20 декабря 2026 года.*
 
@@ -155,4 +155,4 @@ DeskDive разделен на четыре слоя: точки входа (`ui
 
 - **Руководства**: [Архитектура](../../docs/architecture.md) · [Конфигурация (`v1` и миграция с `v0.3`)](../../docs/configuration.md) · [CLI, TUI и ACP](../../docs/cli-and-tui.md) · [Бенчмарки и заметки](../../docs/benchmarks.md) · [macOS](../../docs/macos.md) · [Wayland и X11](../../docs/wayland.md)
 - **Сайт и индекс для ИИ**: [Сайт (ru)](https://lymvista.github.io/DeskDive/ru/) · [Заметка об архитектуре v0.4.0 (7 языков)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ru/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
-- **Сообщество и правила**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [Code signing policy](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+- **Сообщество и правила**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md) · [Code signing policy](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)

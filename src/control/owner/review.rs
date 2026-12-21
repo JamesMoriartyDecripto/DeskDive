@@ -24,6 +24,7 @@ pub struct ReviewApproval {
     presentation_id: u64,
     origin: ReviewOrigin,
     proposal: ProposalOrigin,
+    pub(super) still_source: Option<Box<Observation>>,
 }
 
 impl ReviewApproval {
@@ -44,10 +45,13 @@ pub(super) struct Pending {
     pub prompt: ReviewPrompt,
     pub update: Update,
     pub(super) pin: Option<ResolvedAction>,
+    entry: Option<TextEntryEvidence>,
+    pub(super) entry_watch: Option<BoxFuture<'static, ReviewRejection>>,
     origin: ProposalOrigin,
     tool: Option<String>,
     pub(super) grant: Option<GrantLease>,
-    withdrawn: bool,
+    options: SubmitOptions,
+    pub(super) withdrawn: bool,
 }
 
 impl Pending {
@@ -67,26 +71,69 @@ impl Pending {
     }
 }
 
-fn on_display(action: &ResolvedAction, monitors: &[crate::desktop::MonitorInfo]) -> bool {
-    let inside = |(x, y)| {
-        action.bounds.contains(x, y)
-            && (monitors.is_empty() || monitors.iter().any(|m| m.bounds.contains(x, y)))
-    };
-    match action.step {
-        ResolvedStep::Click { target, .. }
-        | ResolvedStep::Scroll { target, .. }
-        | ResolvedStep::Move(target) => inside(target.point),
-        ResolvedStep::Drag { from, to } => inside(from.point) && inside(to.point),
-        _ => true,
+async fn check_entry(
+    desktop: &dyn DesktopBackend,
+    original: &TextEntryEvidence,
+) -> Result<(), ReviewRejection> {
+    match desktop.text_entry_evidence().await {
+        Ok(live) if live == *original => Ok(()),
+        Ok(TextEntryEvidence::Protected | TextEntryEvidence::Unavailable) | Err(_) => {
+            Err(ReviewRejection::EntryBlocked)
+        }
+        Ok(_) => Err(ReviewRejection::FocusChanged),
+    }
+}
+
+impl Work {
+    async fn recheck_entry(
+        &self,
+        original: Option<&TextEntryEvidence>,
+    ) -> Result<(), ControlError> {
+        let Some(original) = original else {
+            return Ok(());
+        };
+        self.wait(async {
+            check_entry(self.desktop.as_ref(), original)
+                .await
+                .map_err(ControlError::ReviewRejected)
+        })
+        .await
     }
 }
 
 impl Owner {
-    pub(super) fn propose(&mut self, update: Update, mut reply: Destination, review_id: u64) {
+    pub(super) fn propose(
+        &mut self,
+        update: Update,
+        mut reply: Destination,
+        review_id: u64,
+        entry: Option<TextEntryEvidence>,
+    ) {
         if !self.permits(&reply.origin) {
             self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
             return;
         }
+        let application = if let Some(TextEntryEvidence::UnknownFocus {
+            application,
+            window_id,
+        }) = &entry
+        {
+            if self.config.unknown_text_focus != UnknownTextFocus::Confirm
+                || application.trim().is_empty()
+                || window_id.trim().is_empty()
+            {
+                self.review_observation = None;
+                self.finish_step(
+                    reply,
+                    None,
+                    Ok(ResultMsg::Failed("Text entry blocked".into())),
+                );
+                return;
+            }
+            Some(application.clone())
+        } else {
+            None
+        };
         self.review_ctrl = false;
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
@@ -109,15 +156,31 @@ impl Owner {
             // The overlay needs an absolute bound even during its first draw.
             // The owner only arms the operator timer when the pin is ready.
             deadline: work.ctx.deadline,
-            details: gate::details(&update),
+            details: gate::details(&update, application),
         };
+        // Poll only while the card is idle. The owner still services takeover,
+        // cancellation and the original deadline while AX is in flight.
+        let entry_watch = entry.clone().map(|original| {
+            let desktop = self.desktop.clone();
+            Box::pin(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if let Err(reason) = check_entry(desktop.as_ref(), &original).await {
+                        return reason;
+                    }
+                }
+            }) as BoxFuture<'static, _>
+        });
         self.pending = Some(Pending {
             prompt: prompt.clone(),
             update: update.clone(),
             pin: None,
+            entry: entry.clone(),
+            entry_watch,
             origin: reply.origin.clone(),
             tool: reply.tool.take(),
             grant: reply.grant.take(),
+            options: reply.options,
             withdrawn: false,
         });
         let mut scene = self.scene();
@@ -126,6 +189,16 @@ impl Owner {
             let result = async {
                 work.wait(work.desktop.release_all_inputs()).await?;
                 let frame = work.capture(work.capture_request.clone()).await?;
+                if let Some(TextEntryEvidence::UnknownFocus {
+                    application,
+                    window_id,
+                }) = &entry
+                    && !frame.active_window.as_ref().is_some_and(|window| {
+                        window.app.as_ref() == Some(application) && window.id == *window_id
+                    })
+                {
+                    return Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged));
+                }
                 scene.bounds = frame.bounds;
                 let pin = match update {
                     Update::Ready(Action::Wait(delay)) => ResolvedAction::wait(&frame, delay),
@@ -134,11 +207,12 @@ impl Owner {
                             .await?
                     }
                 };
-                if !on_display(&pin, &frame.monitors) {
+                if !gate::on_display(&pin, &frame.monitors) {
                     return Err(ControlError::InvalidRequest(
                         "Target outside captured display".into(),
                     ));
                 }
+                work.recheck_entry(entry.as_ref()).await?;
                 work.present_review(scene, context, prompt, pin.preview(), timeout)
                     .await?;
                 Ok(pin)
@@ -152,7 +226,7 @@ impl Owner {
         if self.status.review_id != Some(id) {
             return Err(ControlError::InvalidRequest("No matching review".into()));
         }
-        self.interrupt(Paused).await
+        self.pause_for(PauseCause::Operator).await
     }
 
     pub(super) fn finish_review(
@@ -181,15 +255,20 @@ impl Owner {
         let _ = self.outcomes.send((approval.review_id(), outcome_result));
     }
 
+    pub(super) async fn reject_review(&mut self, reason: ReviewRejection) -> ResultMsg {
+        let _ = self.pause_for(PauseCause::Review(reason)).await;
+        let message = match reason {
+            ReviewRejection::Withdrawn => "Tool call cancelled before confirmation",
+            ReviewRejection::Expired => "Review expired",
+            ReviewRejection::AuthorityLost => "Execution authority expired",
+            _ => crate::ui_copy::ERR_DRIFT_CANCELLED,
+        };
+        ResultMsg::Failed(message.into())
+    }
+
     async fn refuse_withdrawn(&mut self, approval: ReviewApproval) {
-        let _ = self.interrupt(Paused).await;
-        self.finish_review(
-            approval,
-            None,
-            Ok(ResultMsg::Failed(
-                "Tool call cancelled before confirmation".into(),
-            )),
-        );
+        let failure = self.reject_review(ReviewRejection::Withdrawn).await;
+        self.finish_review(approval, None, Ok(failure));
     }
 
     pub(super) async fn activate_review(&mut self, id: u64, origin: ReviewOrigin) {
@@ -222,6 +301,12 @@ impl Owner {
             presentation_id: pending.prompt.presentation_id,
             origin,
             proposal: pending.origin.clone(),
+            still_source: self
+                .last
+                .as_ref()
+                .filter(|_| matches!(pending.update, Update::StillExport))
+                .cloned()
+                .map(Box::new),
         };
         if pending.withdrawn {
             self.refuse_withdrawn(approval).await;
@@ -230,6 +315,7 @@ impl Owner {
         let Some(pin) = pending.pin.clone() else {
             return;
         };
+        let entry = pending.entry.clone();
         let baseline = (pin.observation_id, pin.bounds);
         let mut work = self.work();
         let mut scene = self.scene();
@@ -242,17 +328,18 @@ impl Owner {
                     .clone()
                     .filter(|o| (o.observation_id, o.bounds) == baseline)
                 else {
-                    return Ok(Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into()));
+                    return Err(ControlError::ReviewRejected(
+                        ReviewRejection::EvidenceUnavailable,
+                    ));
                 };
                 let after = work.capture(work.capture_request.clone()).await?;
-                if !on_display(&pin, &after.monitors) {
-                    return Ok(Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into()));
-                }
-                let gate = gate::recheck(&before, &after);
-                if gate == Gate::Allow {
-                    work.wait(work.overlay.present_hud(scene, context)).await?;
-                }
-                Ok(gate)
+                gate::recheck(&before, &after, &pin).map_err(ControlError::ReviewRejected)?;
+                work.recheck_entry(entry.as_ref()).await?;
+                work.wait(work.overlay.present_hud(scene, context)).await?;
+                // Keep the original evidence, withdrawal and deadline live
+                // through the last capture, before handing off to execution.
+                work.refresh_review(&before, &pin).await?;
+                work.recheck_entry(entry.as_ref()).await
             }
             .await;
             (work, Completion::Rechecked(approval, result))
@@ -262,7 +349,7 @@ impl Owner {
     pub(super) async fn rechecked(
         &mut self,
         approval: ReviewApproval,
-        result: Result<Gate, ControlError>,
+        result: Result<(), ControlError>,
     ) {
         let pending = self
             .pending
@@ -274,6 +361,8 @@ impl Owner {
             return;
         }
         let reply = Destination {
+            options: pending.options,
+            still: matches!(pending.update, Update::StillExport),
             tool: pending.tool,
             grant: pending.grant,
             ..Destination::new(pending.origin)
@@ -282,23 +371,32 @@ impl Owner {
         let pin = pending
             .pin
             .expect("only a presented review can be approved");
-        let result = match result {
-            Ok(Gate::Allow)
-                if self.permits(&approval.proposal)
-                    && approval.proposal == reply.origin
-                    && self.intervention_available()
-                    && approval.presentation_id() == pending.prompt.presentation_id
-                    && Instant::now() < pending.prompt.deadline =>
+        let reason = match result {
+            Ok(()) if Instant::now() >= pending.prompt.deadline => ReviewRejection::Expired,
+            Ok(())
+                if !self.permits(&approval.proposal)
+                    || approval.proposal != reply.origin
+                    || !self.intervention_available()
+                    || approval.presentation_id() != pending.prompt.presentation_id =>
             {
+                ReviewRejection::AuthorityLost
+            }
+            Ok(()) => {
                 self.status.state = Running;
-                self.execute(pending.update, reply, Some((approval, pin)));
+                self.execute(pending.update, reply, Some((approval, pin, pending.entry)));
                 return;
             }
-            Ok(Gate::Block(reason)) => Ok(ResultMsg::Failed(reason)),
-            Ok(_) => Ok(ResultMsg::Failed("Review expired".into())),
-            Err(err) => Err(err),
+            Err(ControlError::ReviewRejected(reason)) => reason,
+            Err(error) => {
+                self.report_error(&error);
+                let _ = self
+                    .pause_for(PauseCause::Review(ReviewRejection::EvidenceUnavailable))
+                    .await;
+                self.finish_review(approval, Some(reply), Err(error));
+                return;
+            }
         };
-        let _ = self.interrupt(Paused).await;
-        self.finish_review(approval, Some(reply), result);
+        let failure = self.reject_review(reason).await;
+        self.finish_review(approval, Some(reply), Ok(failure));
     }
 }

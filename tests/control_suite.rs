@@ -11,8 +11,9 @@ use deskdive::{
     control::*,
     desktop::{
         Capabilities, CaptureRequest, DesktopBackend, DesktopError, FakeDesktop, FocusCandidate,
-        InputEvent, InputKind, InputSource, MouseButton, NormPoint, Observation, PointerState,
-        Primitive, Receipt, Rect, WindowInfo,
+        InputEvent, InputKind, InputSource, InterventionSource, MonitorInfo, MouseButton,
+        NormPoint, Observation, PointerState, Primitive, Receipt, Rect, TextEntryEvidence,
+        WindowInfo,
     },
     models::{
         BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
@@ -233,7 +234,13 @@ async fn capture_errors_reach_the_console_before_prompt_and_review_pauses() {
                 Some(ControlError::Desktop(DesktopError::Unavailable(_)))
             ));
         }
-        until_state(&control, SessionState::Paused).await;
+        let status = until_state(&control, SessionState::Paused).await;
+        if phase == "confirmation" {
+            assert_eq!(
+                status.pause_cause,
+                Some(PauseCause::Review(ReviewRejection::EvidenceUnavailable))
+            );
+        }
         let mut errors = Vec::new();
         loop {
             match events.try_recv().unwrap() {
@@ -567,6 +574,275 @@ async fn review(control: &ControlHandle, update: Update) -> u64 {
     status.review_id.unwrap()
 }
 
+struct QuartzDesktop {
+    io: Arc<Harness>,
+    evidence: Mutex<std::collections::VecDeque<TextEntryEvidence>>,
+}
+
+impl DesktopBackend for QuartzDesktop {
+    fn capabilities(&self) -> Capabilities {
+        let mut caps = self.io.capabilities();
+        caps.intervention.as_mut().unwrap().source = InterventionSource::QuartzEventTap;
+        caps
+    }
+
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        Box::pin(async {
+            let mut evidence = self.evidence.lock().unwrap();
+            if evidence.len() > 1 {
+                Ok(evidence.pop_front().unwrap())
+            } else {
+                Ok(evidence[0].clone())
+            }
+        })
+    }
+
+    fn paste_chord(&self) -> Vec<String> {
+        vec!["Meta".into(), "v".into()]
+    }
+
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.io.observe(request)
+    }
+
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        self.io.apply(id, primitive, token)
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        DesktopBackend::events(self.io.as_ref())
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.io.release_all_inputs()
+    }
+}
+
+async fn quartz_control(mode: ExecutionMode) -> (Arc<QuartzDesktop>, ControlHandle) {
+    let io = Arc::new(Harness::default());
+    io.window.store(42, Ordering::Relaxed);
+    let desktop = Arc::new(QuartzDesktop {
+        io: io.clone(),
+        evidence: Mutex::new(
+            [TextEntryEvidence::UnknownFocus {
+                application: "Editor".into(),
+                window_id: "42".into(),
+            }]
+            .into(),
+        ),
+    });
+    let control = start_control(
+        ControlConfig {
+            execution_mode: mode,
+            unknown_text_focus: UnknownTextFocus::Confirm,
+            ..config()
+        },
+        desktop.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    (desktop, control)
+}
+
+#[tokio::test]
+async fn unknown_focus_requires_a_named_private_review_for_each_operation() {
+    use deskdive::overlay::ReviewAction;
+    for mode in [ExecutionMode::Standard, ExecutionMode::StepConfirm] {
+        let (desktop, control) = quartz_control(mode).await;
+        let io = &desktop.io;
+        let first = review(&control, Update::Ready(Action::Text("secret".into()))).await;
+        let details = io.last_review().details;
+        assert_eq!(details.application.as_deref(), Some("Editor"));
+        assert_eq!(details.action, ReviewAction::Text { characters: 6 });
+        assert_eq!(details.target, None);
+        assert!(io.applied.lock().unwrap().is_empty());
+        assert!(matches!(
+            click_confirm(io, &control, first).await.unwrap(),
+            ResultMsg::Executed { .. }
+        ));
+        let second = review(&control, semantic("clipboard_paste", "")).await;
+        assert_ne!(first, second);
+        assert_eq!(
+            io.last_review().details.application.as_deref(),
+            Some("Editor")
+        );
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        click_confirm(io, &control, second).await.unwrap();
+        assert!(matches!(io.applied.lock().unwrap().as_slice(),
+            [(_, Primitive::Text(text)), (_, Primitive::Key { chord })]
+            if text == "secret" && chord == &["Meta", "v"]));
+        desktop.evidence.lock().unwrap()[0] = TextEntryEvidence::Protected;
+        let next = submit(&control, Update::Ready(Action::Text("blocked".into())))
+            .await
+            .unwrap();
+        assert!(matches!(next, ResultMsg::Failed(_)));
+        assert_eq!(io.applied.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn unknown_focus_never_offers_a_card_for_a_different_captured_window() {
+    let (desktop, control) = quartz_control(ExecutionMode::Standard).await;
+    desktop.io.window.store(43, Ordering::Relaxed);
+    assert!(matches!(
+        submit(&control, semantic("clipboard_paste", "")).await,
+        Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged))
+    ));
+    assert!(
+        !desktop
+            .io
+            .scenes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|scene| matches!(scene.pill, PillState::Reviewing(_)))
+    );
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_focus_approval_is_revoked_on_ax_drift_or_protection_even_with_identical_pixels() {
+    use ReviewRejection::{EntryBlocked, FocusChanged};
+    use TextEntryEvidence::*;
+    for (live, cause) in [
+        (
+            UnknownFocus {
+                application: "Editor".into(),
+                window_id: "43".into(),
+            },
+            FocusChanged,
+        ),
+        (
+            UnknownFocus {
+                application: "Other".into(),
+                window_id: "42".into(),
+            },
+            FocusChanged,
+        ),
+        (Clear, FocusChanged),
+        (Protected, EntryBlocked),
+        (Unavailable, EntryBlocked),
+    ] {
+        let (desktop, control) = quartz_control(ExecutionMode::Standard).await;
+        let io = &desktop.io;
+        let id = review(&control, semantic("clipboard_paste", "private")).await;
+        let details = io.last_review().details;
+        assert_eq!(details.target, None);
+        assert_eq!(details.effect, None);
+        desktop.evidence.lock().unwrap()[0] = live;
+        assert!(matches!(
+            click_confirm(io, &control, id).await.unwrap(),
+            ResultMsg::Failed(_)
+        ));
+        let status = control.status().await.unwrap();
+        assert_eq!(status.pause_cause, Some(PauseCause::Review(cause)));
+        assert_eq!(status.review_id, None);
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn idle_text_review_dismisses_on_focus_drift_or_protection_without_a_click() {
+    for (live, cause) in [
+        (
+            TextEntryEvidence::UnknownFocus {
+                application: "Editor".into(),
+                window_id: "43".into(),
+            },
+            ReviewRejection::FocusChanged,
+        ),
+        (TextEntryEvidence::Protected, ReviewRejection::EntryBlocked),
+    ] {
+        let (desktop, control) = quartz_control(ExecutionMode::Standard).await;
+        let id = review(&control, semantic("clipboard_paste", "")).await;
+        let captures = desktop.io.captures.load(Ordering::Relaxed);
+        desktop.evidence.lock().unwrap()[0] = live;
+        let status = until_state(&control, SessionState::Paused).await;
+        assert_eq!(status.pause_cause, Some(PauseCause::Review(cause)));
+        assert_eq!(status.review_id, None);
+        assert_eq!(desktop.io.captures.load(Ordering::Relaxed), captures);
+        desktop.io.confirm(id);
+        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn secure_input_after_the_approval_check_still_prevents_paste() {
+    let (desktop, control) = quartz_control(ExecutionMode::StepConfirm).await;
+    let id = review(&control, semantic("clipboard_paste", "")).await;
+    desktop
+        .evidence
+        .lock()
+        .unwrap()
+        .push_back(TextEntryEvidence::Protected);
+    let outcome = click_confirm(&desktop.io, &control, id).await.unwrap();
+    assert!(matches!(outcome, ResultMsg::Failed(_)));
+    assert_eq!(
+        control.status().await.unwrap().pause_cause,
+        Some(PauseCause::Review(ReviewRejection::EntryBlocked))
+    );
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn review_scroll_requires_a_physical_current_presentation_hit() {
+    for source in [InputSource::Physical, InputSource::ExternalInjected] {
+        let io = Arc::new(Harness::default());
+        let control = io
+            .start_with_config(ControlConfig {
+                interrupt_on_external_input: true,
+                ..config()
+            })
+            .await;
+        let review_id = review(&control, delete()).await;
+        let prompt = io.last_review();
+        io.review_scroll
+            .store(prompt.presentation_id, Ordering::Relaxed);
+        let wheel = InputKind::Scroll { delta: 1 };
+        io.physical(wheel.clone());
+        let status = control.status().await.unwrap();
+        assert_eq!(status.review_id, Some(review_id));
+        assert_eq!(io.last_review().deadline, prompt.deadline);
+        if source == InputSource::Physical {
+            io.review_scroll
+                .store(prompt.presentation_id + 1, Ordering::Relaxed);
+        }
+        io.input.push(InputEvent {
+            source,
+            at: Instant::now(),
+            server_time_ms: None,
+            kind: wheel,
+        });
+        let status = control.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Paused);
+        assert_eq!(
+            status.pause_cause,
+            Some(if source == InputSource::Physical {
+                PauseCause::PhysicalTakeover
+            } else {
+                PauseCause::ExternalInput
+            })
+        );
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn review_frees_the_pointer_before_showing_the_prompt_and_requires_the_matching_id() {
     let io = Arc::new(Harness::default());
@@ -607,7 +883,7 @@ async fn review_frees_the_pointer_before_showing_the_prompt_and_requires_the_mat
     assert_eq!(
         *io.applied.lock().unwrap(),
         [(
-            2,
+            3,
             Primitive::Key {
                 chord: vec!["Shift".into(), "Delete".into()]
             }
@@ -634,10 +910,447 @@ async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_pro
         let paused = control.status().await.unwrap();
         assert_eq!(paused.state, SessionState::Paused);
         assert_eq!(paused.review_id, None);
+        let reason = if focus_changed {
+            ReviewRejection::FocusChanged
+        } else {
+            ReviewRejection::TargetChanged
+        };
+        assert_eq!(paused.pause_cause, Some(PauseCause::Review(reason)));
         control.resume().await.unwrap();
+        assert_eq!(control.status().await.unwrap().pause_cause, None);
         assert!(click_confirm(&io, &control, id).await.is_err());
         assert!(io.applied.lock().unwrap().is_empty());
     }
+}
+
+const fn rect(x: i32, y: i32, width: u32, height: u32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+const WINDOW: Rect = rect(-150, 0, 130, 100);
+const BUTTON: Rect = rect(-60, 30, 24, 20);
+const REMOTE_BUTTON: Rect = rect(40, 20, 24, 20);
+
+// Capture 1 is the displayed pin, 2 is physical approval, 3 is the refresh before input.
+fn review_frames() -> [Observation; 3] {
+    let frame = Observation {
+        observation_id: 0, // Assigned by the harness on capture.
+        captured_at: Instant::now(),
+        bounds: rect(-160, -10, 320, 120),
+        frame: Arc::new(image::RgbaImage::from_pixel(
+            320,
+            120,
+            image::Rgba([0, 0, 0, 255]),
+        )),
+        monitors: [(-160, 2.0), (0, 1.0)]
+            .into_iter()
+            .map(|(x, scale_factor)| MonitorInfo {
+                id: x.to_string(),
+                bounds: rect(x, -10, 160, 120),
+                primary: x == 0,
+                work_area: None,
+                scale_factor,
+            })
+            .collect(),
+        active_window: Some(WindowInfo {
+            id: "42".into(),
+            title: "Draft".into(),
+            app: Some("Editor".into()),
+            editable: None,
+            bounds: Some(WINDOW),
+        }),
+        pointer: None,
+    };
+    // No time passes between approval and the post-card refresh.
+    [frame.clone(), frame.clone(), frame]
+}
+
+fn changed_at(capture: u64, edit: impl FnOnce(&mut Observation)) -> [Observation; 3] {
+    let mut frames = review_frames();
+    edit(&mut frames[capture as usize - 1]);
+    frames
+}
+
+fn paint(frame: &mut Observation, x: u32, y: u32, width: u32, height: u32) {
+    let raster = Arc::make_mut(&mut frame.frame);
+    for row in y..y + height {
+        for col in x..x + width {
+            raster.put_pixel(col, row, image::Rgba([255; 4]));
+        }
+    }
+}
+
+async fn reviewed_action(
+    action: Action,
+    targets: &[ResolvedTarget],
+    frames: [Observation; 3],
+    rejection: Option<(u64, ReviewRejection)>,
+) {
+    let [original, approval, refresh] = frames;
+    let io = Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            continuous_motor: true,
+            ..Default::default()
+        },
+        locations: Mutex::new(targets.iter().copied().collect()),
+        observations: Mutex::new([original, approval, refresh.clone(), refresh].into()),
+        ..Default::default()
+    });
+    let control = io
+        .start_with_config(ControlConfig {
+            execution_mode: ExecutionMode::StepConfirm,
+            ..config()
+        })
+        .await;
+    let id = review(&control, Update::Ready(action)).await;
+    assert_eq!(io.captures.load(Ordering::Relaxed), 1);
+    let result = click_confirm(&io, &control, id).await.unwrap();
+    let status = control.status().await.unwrap();
+    assert_eq!(status.review_id, None);
+    assert_eq!(io.goals.lock().unwrap().len(), targets.len());
+    if let Some((capture, reason)) = rejection {
+        assert_eq!(
+            result,
+            ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()),
+            "capture {capture}"
+        );
+        assert_eq!(status.state, SessionState::Paused);
+        assert_eq!(status.pause_cause, Some(PauseCause::Review(reason)));
+        assert_eq!(io.captures.load(Ordering::Relaxed), capture);
+        assert!(io.applied.lock().unwrap().is_empty());
+    } else {
+        assert!(
+            matches!(result, ResultMsg::Verified(_) | ResultMsg::Executed { .. }),
+            "{result:?}"
+        );
+        assert_eq!(status.state, SessionState::Ready);
+        assert_eq!(status.pause_cause, None);
+        assert!(matches!(io.applied.lock().unwrap().as_slice(), [(3, _)]));
+    }
+}
+
+async fn check_drag_endpoints(capture: u64) {
+    let drag = Action::Drag {
+        from: Target::Query("handle".into()),
+        to: Target::Query("destination".into()),
+    };
+    let pins = [
+        ResolvedTarget {
+            point: (-100, 40),
+            bounds: None,
+        },
+        ResolvedTarget {
+            point: (60, 40),
+            bounds: None,
+        },
+    ];
+    let boxed = pins.map(|pin| ResolvedTarget {
+        bounds: Some(rect(pin.point.0 - 4, 30, 8, 30)),
+        ..pin
+    });
+    for endpoints in [boxed, pins] {
+        for x in [220, 60] {
+            let frames = changed_at(capture, |frame| paint(frame, x, 45, 2, 16));
+            reviewed_action(
+                drag.clone(),
+                &endpoints,
+                frames,
+                Some((capture, ReviewRejection::TargetChanged)),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_approval_rejects_a_caret_at_either_drag_endpoint() {
+    check_drag_endpoints(2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_refresh_rejects_a_caret_at_either_drag_endpoint() {
+    check_drag_endpoints(3).await;
+}
+
+async fn reviewed_click(
+    frames: [Observation; 3],
+    pin: Rect,
+    rejection: Option<(u64, ReviewRejection)>,
+) {
+    let target = ResolvedTarget {
+        point: (
+            pin.x + (pin.width / 2) as i32,
+            pin.y + (pin.height / 2) as i32,
+        ),
+        bounds: Some(pin),
+    };
+    reviewed_action(
+        Action::Click {
+            target: Target::Query("button".into()),
+            button: MouseButton::Left,
+            count: 1,
+        },
+        &[target],
+        frames,
+        rejection,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_allows_an_isolated_retina_blink_outside_the_pin_at_both_checks() {
+    for capture in [2, 3] {
+        let frames = changed_at(capture, |frame| paint(frame, 30, 35, 4, 24));
+        reviewed_click(frames, BUTTON, None).await;
+        for (width, height) in [(4, 4), (5, 24), (4, 49)] {
+            let frames = changed_at(capture, |frame| paint(frame, 30, 35, width, height));
+            reviewed_click(
+                frames,
+                BUTTON,
+                Some((capture, ReviewRejection::TargetChanged)),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_retina_enter_requires_a_native_2x_display_and_plain_enter() {
+    for capture in [2, 3] {
+        for (keys, scale, allowed) in [
+            (vec!["Enter"], 2., true),
+            (vec!["Enter"], 1., false),
+            (vec!["Ctrl", "Enter"], 2., false),
+            (vec!["Delete"], 2., false),
+        ] {
+            let mut frames = changed_at(capture, |frame| paint(frame, 30, 35, 4, 24));
+            for frame in &mut frames {
+                frame.monitors[0].scale_factor = scale;
+            }
+            let key = Action::Key {
+                chord: keys.into_iter().map(str::to_owned).collect(),
+            };
+            let rejection = (!allowed).then_some((capture, ReviewRejection::TargetChanged));
+            reviewed_action(key, &[], frames, rejection).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_wide_blink_must_fit_one_retina_display_when_window_bounds_are_unknown() {
+    for capture in [2, 3] {
+        for x in [30, 158, 220] {
+            let mut frames = changed_at(capture, |frame| paint(frame, x, 35, 4, 24));
+            for frame in &mut frames {
+                frame.active_window.as_mut().unwrap().bounds = None;
+            }
+            let enter = Action::Key {
+                chord: vec!["Enter".into()],
+            };
+            let rejection = (x != 30).then_some((capture, ReviewRejection::TargetChanged));
+            reviewed_action(enter, &[], frames, rejection).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_reports_focus_topology_and_raster_changes_at_both_checks() {
+    use ReviewRejection::{DisplayChanged, FocusChanged};
+    for capture in [2, 3] {
+        let frames = changed_at(capture, |f| {
+            f.active_window.as_mut().unwrap().id = "43".into()
+        });
+        reviewed_click(frames, BUTTON, Some((capture, FocusChanged))).await;
+        let frames = changed_at(capture, |f| f.monitors[1].scale_factor = 1.5);
+        reviewed_click(frames, BUTTON, Some((capture, DisplayChanged))).await;
+        let frames = changed_at(capture, |f| f.monitors[1].bounds.x += 1);
+        reviewed_click(frames, BUTTON, Some((capture, DisplayChanged))).await;
+        let frames = changed_at(capture, |f| {
+            f.frame = Arc::new(image::RgbaImage::new(160, 60))
+        });
+        reviewed_click(frames, BUTTON, Some((capture, DisplayChanged))).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_maps_the_entire_pin_into_a_reduced_negative_origin_capture() {
+    // The remote pin ends at (63,39), mapping to (111,24) on the half-size raster.
+    for capture in [2, 3] {
+        for x in [111, 112] {
+            let mut frames = review_frames();
+            for frame in &mut frames {
+                frame.frame = Arc::new(image::RgbaImage::new(160, 60));
+            }
+            paint(&mut frames[capture as usize - 1], x, 24, 1, 1);
+            let rejection = (x == 111).then_some((capture, ReviewRejection::TargetChanged));
+            reviewed_click(frames, REMOTE_BUTTON, rejection).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_refuses_ambiguous_or_missing_source_pixels() {
+    for width in [0, 1] {
+        let mut frames = review_frames();
+        for frame in &mut frames {
+            frame.frame = Arc::new(image::RgbaImage::new(width, 60));
+        }
+        reviewed_click(
+            frames,
+            BUTTON,
+            Some((2, ReviewRejection::EvidenceUnavailable)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_dual_monitor_ignores_only_repaints_outside_the_window_and_pin() {
+    for capture in [2, 3] {
+        let frames = changed_at(capture, |frame| paint(frame, 250, 30, 40, 40));
+        reviewed_click(frames, REMOTE_BUTTON, None).await;
+        for x in [70, 201] {
+            let frames = changed_at(capture, |frame| paint(frame, x, 31, 4, 4));
+            reviewed_click(
+                frames,
+                REMOTE_BUTTON,
+                Some((capture, ReviewRejection::TargetChanged)),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_keeps_the_whole_pin_even_when_it_matches_the_window_interior() {
+    let interior = rect(-149, 1, 128, 98);
+    for capture in [2, 3] {
+        for pin in [interior, WINDOW] {
+            for (w, h) in [(1, 1), (2, 16)] {
+                let frames = changed_at(capture, |frame| paint(frame, 11, 11, w, h));
+                reviewed_click(frames, pin, Some((capture, ReviewRejection::TargetChanged))).await;
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_checks_the_far_side_of_a_mixed_dpi_macos_window() {
+    for capture in [2, 3] {
+        let mut frames = changed_at(capture, |frame| paint(frame, 190, 30, 7, 7));
+        for frame in &mut frames {
+            frame.monitors[0].scale_factor = 1.;
+            frame.monitors[1].scale_factor = 2.;
+            // Quartz projects the whole window with the first display's scale.
+            // Its last 20 points cover 40 pixels on the second display.
+            frame.active_window.as_mut().unwrap().bounds = Some(rect(-60, 0, 80, 60));
+        }
+        reviewed_click(
+            frames,
+            BUTTON,
+            Some((capture, ReviewRejection::TargetChanged)),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_refresh_compares_with_the_original_pin() {
+    // Two successive changes of three levels look like rounding noise in
+    // isolation. Together they change the originally reviewed button.
+    let mut frames = review_frames();
+    for (frame, level) in frames.iter_mut().zip([0, 3, 6]) {
+        Arc::make_mut(&mut frame.frame).get_pixel_mut(103, 41).0[0] = level;
+    }
+    reviewed_click(frames, BUTTON, Some((3, ReviewRejection::TargetChanged))).await;
+}
+
+async fn check_refresh_rejection(reason: ReviewRejection) {
+    use ReviewRejection::{EvidenceUnavailable, Expired, Withdrawn};
+    let io = Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            continuous_motor: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let control = io.start().await;
+    control.command("go".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let [original, approval, _] = review_frames();
+    io.observations.lock().unwrap().extend([original, approval]);
+    io.locations.lock().unwrap().push_back(ResolvedTarget {
+        point: (-50, 40),
+        bounds: Some(BUTTON),
+    });
+    let command = queue_brain_update(&io, &control, query_click("Delete")).await;
+    let id = until_state(&control, SessionState::Reviewing)
+        .await
+        .review_id
+        .unwrap();
+    let mut outcomes = control.review_outcomes();
+    io.fail_capture
+        .store(reason == EvidenceUnavailable, Ordering::Relaxed);
+    io.stall_capture
+        .store(reason != EvidenceUnavailable, Ordering::Relaxed);
+    io.confirm(id);
+    if reason != EvidenceUnavailable {
+        until_logged(&io, "capturing").await;
+        if reason == Expired {
+            tokio::time::advance(config().review_timeout).await;
+            assert_eq!(
+                control.status().await.unwrap().pause_cause,
+                Some(PauseCause::Review(Expired))
+            );
+        } else {
+            io.brains.lock().unwrap()[0]
+                .1
+                .unbounded_send(withdraw(command))
+                .unwrap();
+            io.resume_capture.notify_one();
+        }
+    }
+    let (attempt, result) = timeout(Duration::from_secs(1), outcomes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt, id);
+    if reason == Withdrawn {
+        assert_eq!(
+            result.unwrap(),
+            ResultMsg::Failed("Tool call cancelled before confirmation".into())
+        );
+    } else {
+        assert!(result.is_err());
+    }
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Paused);
+    assert_eq!(status.review_id, None);
+    assert_eq!(status.pause_cause, Some(PauseCause::Review(reason)));
+    assert!(io.applied.lock().unwrap().is_empty());
+    let trace = io.trace.lock().unwrap();
+    assert_eq!(trace.iter().filter(|e| **e == "hide").count(), 4);
+    assert_eq!(trace.iter().filter(|e| **e == "restore").count(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_refresh_expires_at_the_original_deadline() {
+    check_refresh_rejection(ReviewRejection::Expired).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_refresh_honors_tool_withdrawal() {
+    check_refresh_rejection(ReviewRejection::Withdrawn).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_refresh_capture_failure_pauses_with_evidence_unavailable() {
+    check_refresh_rejection(ReviewRejection::EvidenceUnavailable).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -653,6 +1366,10 @@ async fn timeout_does_not_execute_and_late_confirmation_cannot_revive_review() {
     assert_eq!(control.status().await.unwrap().review_id, Some(id));
     tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert_eq!(
+        control.status().await.unwrap().pause_cause,
+        Some(PauseCause::Review(ReviewRejection::Expired))
+    );
     assert!(click_confirm(&io, &control, id).await.is_err());
     io.confirm(id);
     tokio::time::advance(Duration::from_secs(30)).await;
@@ -766,7 +1483,7 @@ async fn destructive_query_waits_for_confirmation_and_uses_the_rechecked_frame()
     assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
     assert!(matches!(
         hud.io.applied.lock().unwrap().as_slice(),
-        [(3, Primitive::Click { .. })]
+        [(4, Primitive::Click { .. })]
     ));
     let cues = hud.cues.lock().unwrap();
     assert!(
@@ -818,7 +1535,7 @@ async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fres
     assert!(matches!(
         result,
         ResultMsg::Verified(Evidence {
-            observation_id: 3,
+            observation_id: 4,
             verdict: Verdict::Confirmed { .. },
             ..
         })
@@ -826,7 +1543,7 @@ async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fres
     let applied = io.applied.lock().unwrap();
     let [
         (
-            2,
+            3,
             Primitive::Click {
                 point,
                 button: MouseButton::Left,
@@ -851,8 +1568,8 @@ async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fres
     );
     let checks = io.checks.lock().unwrap();
     assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].before.observation_id, 2);
-    assert_eq!(checks[0].after.observation_id, 3);
+    assert_eq!(checks[0].before.observation_id, 3);
+    assert_eq!(checks[0].after.observation_id, 4);
     assert_eq!(checks[0].expected_effect, "Done");
     assert_eq!(
         checks[0].target_roi,
@@ -1778,7 +2495,12 @@ async fn withdrawn_brain_tool_stays_in_review_but_cannot_be_confirmed() {
                 .unwrap(),
             ResultMsg::Failed("Tool call cancelled before confirmation".into())
         );
-        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+        let status = control.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Paused);
+        assert_eq!(
+            status.pause_cause,
+            Some(PauseCause::Review(ReviewRejection::Withdrawn))
+        );
         assert!(io.applied.lock().unwrap().is_empty());
         assert!(ctx.cancellation_token.is_cancelled());
     }

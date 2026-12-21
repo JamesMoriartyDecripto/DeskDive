@@ -20,6 +20,8 @@ use x11rb::{
 use super::*;
 
 pub(crate) use events::PILL_ATOM;
+pub(crate) const CANVAS_ATOM: &[u8] = b"_DESKDIVE_CANVAS";
+pub(crate) const PANEL_ATOM: &[u8] = b"_DESKDIVE_PANEL";
 pub use events::XInputSources;
 
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -649,7 +651,11 @@ impl Driver for X11Desktop {
             .lock()
             .unwrap()
             .grab(&self.conn, bounds)
-            .map_err(backend)
+            .map_err(|err| {
+                err.downcast::<DesktopError>()
+                    .map(|e| *e)
+                    .unwrap_or_else(backend)
+            })
     }
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
         // A focused client can disappear between GetInputFocus and GetProperty.

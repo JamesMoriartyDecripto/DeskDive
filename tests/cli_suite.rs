@@ -11,7 +11,7 @@ fn help_describes_all_four_commands_and_their_options() {
         ),
         (
             vec!["run", "--help"],
-            vec!["--config", "--prompt", "--text-only", "--headless"],
+            vec!["--config", "--prompt", "--text-only", "--headless", "--dev"],
         ),
         (vec!["doctor", "--help"], vec!["--config", "--json"]),
         (
@@ -44,6 +44,34 @@ fn help_describes_all_four_commands_and_their_options() {
         for option in options {
             assert!(usage.contains(option), "Missing {option} in {args:?}");
         }
+    }
+}
+
+#[test]
+fn dev_trace_conflicts_with_json_on_either_side_of_run() {
+    for args in [["run", "--dev", "--json"], ["--json", "run", "--dev"]] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--dev") && stderr.contains("--json"));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn dev_trace_is_not_a_global_daemon_or_mcp_option() {
+    use clap::{Parser, error::ErrorKind};
+    for args in [
+        &["deskdive", "--dev", "mcp"][..],
+        &["deskdive", "mcp", "--dev"],
+        &["deskdive", "daemon", "run", "--dev"],
+        &["deskdive", "doctor", "--json", "--dev"],
+    ] {
+        assert!(
+            matches!(deskdive::cli::Cli::try_parse_from(args),
+            Err(err) if err.kind() == ErrorKind::UnknownArgument),
+            "{args:?}"
+        );
     }
 }
 
@@ -273,6 +301,7 @@ endpoint = "http://{}/v1/private-path"
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
+        .env_remove("DESKDIVE_DOCTOR_ALL_ROUTES")
         .env_remove("CUSTOM_TEST_KEY")
         .env("DEEPSEEK_API_KEY", "shell-sentinel")
         .env_remove("GEMINI_API_KEY")
@@ -328,20 +357,74 @@ endpoint = "http://{}/v1/private-path"
         .unwrap();
     assert!(all_output.status.success());
     let all_report = String::from_utf8(all_output.stdout).unwrap();
-    for name in [
-        "arecord",
-        "aplay",
-        "engine/dexter/.venv",
-        "engine/vlx/.venv",
-        "nvidia-smi",
-    ] {
+    for name in ["arecord", "aplay"] {
         assert!(
             all_report.contains(name),
             "Missing --all-routes check {name}"
         );
     }
+    for name in ["engine/dexter/.venv", "engine/vlx/.venv", "nvidia-smi"] {
+        assert!(!all_report.contains(name), "HTTP-only route probed {name}");
+    }
     for value in ["file-sentinel", "shell-sentinel", "private-path"] {
         assert!(!all_report.contains(value));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_checks_only_selected_local_workers_and_their_gpu() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("workers.toml");
+    for (kind, role, endpoint) in [
+        ("dexter", "motor", "ws://127.0.0.1:1/ws"),
+        ("vlx", "verify", "http://127.0.0.1:1/v1/systemone"),
+        ("systemone", "verify", "http://127.0.0.1:1/v1/systemone"),
+    ] {
+        for active in [false, true] {
+            let route = if active {
+                format!("{role}='test'")
+            } else {
+                String::new()
+            };
+            std::fs::write(
+                &file,
+                format!("version=1\n[routing]\n{route}\n[providers.test]\nkind='{kind}'\nendpoint='{endpoint}'\n"),
+            )
+            .unwrap();
+            for all in [false, true] {
+                let mut cmd = management(home.path(), &["doctor"]);
+                cmd.current_dir(home.path())
+                    .arg("--config")
+                    .arg(&file)
+                    .env_remove("DISPLAY")
+                    .env_remove("WAYLAND_DISPLAY")
+                    .env_remove("DESKDIVE_SESSION")
+                    .env_remove("DESKDIVE_DOCTOR_ALL_ROUTES");
+                if all {
+                    cmd.arg("--all-routes");
+                }
+                let report = json_result(cmd, 0);
+                let checks = report["checks"].as_array().unwrap();
+                let has = |name: &str| checks.iter().any(|c| c["name"] == name);
+                let selected = active || all;
+                assert_eq!(
+                    has("engine/dexter/.venv"),
+                    selected && kind == "dexter",
+                    "{report}"
+                );
+                assert_eq!(
+                    has("engine/vlx/.venv"),
+                    selected && kind == "vlx",
+                    "{report}"
+                );
+                assert_eq!(
+                    has("nvidia-smi"),
+                    selected && kind != "systemone",
+                    "{report}"
+                );
+            }
+        }
     }
 }
 
@@ -356,7 +439,9 @@ fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
             .args(["doctor", "--config"])
             .arg(&file)
             .args(args)
+            .current_dir(home.path())
             .env("HOME", home.path())
+            .env("PATH", home.path())
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("DESKDIVE_SESSION")
@@ -366,7 +451,7 @@ fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    for locale in [Locale::ZhCn, Locale::Ru] {
+    for locale in [Locale::ZhCn, Locale::Ru, Locale::De] {
         std::fs::write(
             &file,
             format!("version=1\n[routing]\n[ui]\nlocale='{}'\n", locale.tag()),
@@ -418,6 +503,26 @@ fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
             serde_json::json!(["Select a realtime provider"])
         );
     }
+
+    std::fs::write(
+        &file,
+        "version=1\n[routing]\nmotor='hand'\n[providers.hand]\nkind='dexter'\nendpoint='ws://127.0.0.1:1/ws'\n[ui]\nlocale='zh-CN'\n",
+    )
+    .unwrap();
+    let human = run(&[]);
+    assert!(
+        human.contains("engine/dexter/.venv 不可用 (Python 3.13)"),
+        "{human}"
+    );
+    assert!(human.contains("nvidia-smi 不可用 (CUDA)"), "{human}");
+    let json = run(&["--json"]);
+    assert_eq!(json, run(&["--locale", "en", "--json"]));
+    let report = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        check(&report, "engine/dexter/.venv")["detail"],
+        "(optional Python 3.13 worker)"
+    );
+    assert_eq!(check(&report, "nvidia-smi")["detail"], "CUDA workers");
 }
 
 #[cfg(target_os = "linux")]
@@ -771,6 +876,119 @@ fn choosing_wayland_selects_the_native_path_even_beside_xwayland() {
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
+#[tokio::test]
+async fn wayland_doctor_only_reads_remote_desktop_device_types() {
+    use futures::StreamExt;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+
+    let mut daemon = match Command::new("dbus-daemon")
+        .args(["--session", "--nofork", "--print-address=1"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        child => child.unwrap(),
+    };
+    let mut address = String::new();
+    BufReader::new(daemon.stdout.take().unwrap())
+        .read_line(&mut address)
+        .await
+        .unwrap();
+    let bus = zbus::connection::Builder::address(address.trim())
+        .name("org.freedesktop.portal.Desktop")
+        .build()
+        .await
+        .unwrap();
+    let mut messages = zbus::MessageStream::from(&bus);
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("offline.toml");
+    std::fs::write(&file, "version=1\n[routing]\n[ui]\nlocale='zh-CN'\n").unwrap();
+    // Make ScreenCast look installed so an accidental session request reaches the bus.
+    let inspect = home.path().join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\necho keepalive-time\n").unwrap();
+    std::fs::set_permissions(inspect, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for (desktop, json, error) in [
+        ("GNOME", true, None),
+        ("GNOME", false, None),
+        (
+            "GNOME",
+            true,
+            Some("org.freedesktop.DBus.Error.UnknownProperty"),
+        ),
+        ("KDE", true, Some("org.freedesktop.DBus.Error.AccessDenied")),
+    ] {
+        let mut cmd = Command::new(BIN);
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env("XDG_RUNTIME_DIR", home.path())
+            .env("XDG_CURRENT_DESKTOP", desktop)
+            .env("DBUS_SESSION_BUS_ADDRESS", address.trim())
+            .args(["doctor", "--session", "wayland", "--config"])
+            .arg(&file)
+            .kill_on_drop(true);
+        if json {
+            cmd.arg("--json");
+        }
+        let mut output = std::pin::pin!(cmd.output());
+        let mut reads = 0;
+        let result = loop {
+            tokio::select! {
+                result = &mut output => break result.unwrap(),
+                msg = messages.next() => {
+                    let msg = msg.unwrap().unwrap();
+                    let header = msg.header();
+                    if header.message_type() != zbus::message::Type::MethodCall {
+                        continue;
+                    }
+                    assert_eq!(header.path().unwrap().as_str(), "/org/freedesktop/portal/desktop");
+                    assert_eq!(header.member().unwrap().as_str(), "Get");
+                    assert_eq!(header.interface().unwrap().as_str(), "org.freedesktop.DBus.Properties");
+                    let body = msg.body();
+                    let property: (&str, &str) = body.deserialize().unwrap();
+                    assert_eq!(property, ("org.freedesktop.portal.RemoteDesktop", "AvailableDeviceTypes"));
+                    reads += 1;
+                    if let Some(error) = error {
+                        bus.reply_error(&header, error, &"private-bus-error").await.unwrap();
+                    } else {
+                        bus.reply(&header, &zbus::Variant::U32(3)).await.unwrap();
+                    }
+                }
+            }
+        };
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(reads, 1);
+        if json {
+            let report = serde_json::from_slice(&result.stdout).unwrap();
+            let devices = check(&report, "Remote desktop devices");
+            if error.is_some() {
+                assert_eq!(devices["ok"], false);
+                assert_eq!(devices["detail"], "unavailable");
+                assert!(!report.to_string().contains("private-bus-error"));
+            } else {
+                assert_eq!(devices["ok"], true);
+                assert_eq!(
+                    devices["detail"],
+                    "advertised devices: KEYBOARD, POINTER (passive query only)"
+                );
+            }
+            assert_eq!(check(&report, "Input injection")["ok"], false);
+        } else {
+            let human = String::from_utf8(result.stdout).unwrap();
+            assert!(
+                human.contains("远程桌面设备查询 报告的设备类型 KEYBOARD, POINTER（仅只读查询）"),
+                "{human}"
+            );
+        }
+    }
+    daemon.kill().await.unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
 #[test]
 fn kde_wayland_doctor_asks_for_spectacle_instead_of_grim() {
     let home = tempfile::tempdir().unwrap();
@@ -960,10 +1178,7 @@ fn mcp_still_starts_on_a_wayland_only_desktop_in_a_build_without_wayland() {
 
 /// Starts `command` as an MCP server, sends `requests` and returns what came back.
 #[cfg(target_os = "linux")]
-fn serve_mcp(
-    mut command: Command,
-    requests: &str,
-) -> (std::process::ExitStatus, String, Vec<serde_json::Value>) {
+fn mcp_output(mut command: Command, requests: &str) -> std::process::Output {
     use std::{io::Write, process::Stdio};
     let mut child = command
         .stdin(Stdio::piped())
@@ -977,7 +1192,15 @@ fn serve_mcp(
         .unwrap()
         .write_all(requests.as_bytes())
         .unwrap();
-    let output = child.wait_with_output().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn serve_mcp(
+    command: Command,
+    requests: &str,
+) -> (std::process::ExitStatus, String, Vec<serde_json::Value>) {
+    let output = mcp_output(command, requests);
     let frames = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -995,6 +1218,38 @@ const LIST_TOOLS: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 "#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verbose_logging_cannot_enable_dev_trace_or_change_mcp_stdout() {
+    let run = |level| {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new(BIN);
+        command
+            .args(["mcp", "--headless"])
+            .env("HOME", home.path())
+            .env("RUST_LOG", level)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION");
+        let output = mcp_output(command, LIST_TOOLS);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success() && !stderr.contains("[dev]"),
+            "{stderr}"
+        );
+        output.stdout
+    };
+    let normal = run("warn");
+    let frames: Vec<_> = serde_json::Deserializer::from_slice(&normal)
+        .into_iter::<serde_json::Value>()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["result"]["serverInfo"]["name"], "deskdive");
+    assert!(frames[1]["result"]["tools"].is_array());
+    assert_eq!(normal, run("trace"));
+}
 
 /// `DISPLAY` unset and a `WAYLAND_DISPLAY` that nothing answers on, as in a shell
 /// outside the graphical session. Before sessions were detected this started.
@@ -1698,6 +1953,17 @@ async fn standalone_remember_persists_and_exits_at_eof() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn run_text_prompt_without_a_display_waits_for_the_reply_at_eof() {
+    run_text_prompt(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn standalone_dev_trace_goes_only_to_stderr() {
+    run_text_prompt(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn run_text_prompt(dev: bool) {
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1760,10 +2026,12 @@ endpoint = "http://{}/v1"
             "--config",
         ])
         .arg(file)
+        .args(dev.then_some("--dev"))
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DESKDIVE_SESSION")
         .env_remove("MISSING_MIC_KEY")
+        .env("RUST_LOG", "trace")
         .env("HOME", home.path())
         .stdin(Stdio::null())
         .output();
@@ -1777,6 +2045,21 @@ endpoint = "http://{}/v1"
         String::from_utf8_lossy(&output.stderr)
     );
     server.await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.contains("[dev]"), dev, "{stderr}");
+    if dev {
+        assert!(
+            stderr
+                .lines()
+                .any(|s| s.contains("[dev]") && s.contains("event=text_delta"))
+        );
+        assert!(
+            stderr
+                .lines()
+                .filter(|s| s.contains("[dev]"))
+                .all(|s| !s.contains("hello") && !s.contains("ready."))
+        );
+    }
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
         "I am ready."
@@ -1837,6 +2120,20 @@ fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
     }
 }
 
+// A disabled Brain rejects free-form commands before the monitor is queried.
+#[cfg(target_os = "linux")]
+const MISSING_MONITOR: &str = r#"
+version=1
+[routing]
+brain="chat"
+[providers.chat]
+kind="openai-compat"
+model="test-model"
+endpoint="http://127.0.0.1:1/v1"
+[control]
+monitor_id="missing-screen"
+"#;
+
 #[cfg(target_os = "linux")]
 #[test]
 fn interactive_quit_is_clean_after_a_reported_command_failure() {
@@ -1845,11 +2142,7 @@ fn interactive_quit_is_clean_after_a_reported_command_failure() {
     };
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("monitor.toml");
-    std::fs::write(
-        &path,
-        "version=1\n[routing]\n[control]\nmonitor_id='missing-screen'\n",
-    )
-    .unwrap();
+    std::fs::write(&path, MISSING_MONITOR).unwrap();
     let args = format!("run --headless --text-only --config '{}'", path.display());
     let number = format!(":{}", display.number);
     let env = [
@@ -1878,11 +2171,7 @@ async fn configured_monitor_is_used_and_piped_failures_survive_eof_and_quit() {
     };
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("monitor.toml");
-    std::fs::write(
-        &path,
-        "version=1\n[routing]\n[control]\nmonitor_id='missing-screen'\n",
-    )
-    .unwrap();
+    std::fs::write(&path, MISSING_MONITOR).unwrap();
     command
         .args(["run", "--text-only", "--headless", "--config"])
         .arg(path)
@@ -2037,6 +2326,31 @@ async fn ipc_command(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn attached_run_rejects_dev_trace_after_read_only_status() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    let status = serde_json::from_value(serde_json::json!({
+        "session": {"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
+    })).unwrap();
+    let output = ipc_command(
+        "run",
+        &["--dev", "--headless", "--prompt", "hello"],
+        IpcRequest::StatusCurrent,
+        IpcResponse::Status(status),
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("--dev") && stderr.contains("standalone"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("[dev]"));
+    assert!(output.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn uplink_steer_timeout_reports_uncertain_delivery() {
     use deskdive::daemon::{IpcRequest, IpcResponse, JobRef};
     let job_ref = JobRef(uuid::Uuid::new_v4());
@@ -2178,7 +2492,7 @@ async fn record_commands_share_the_ipc_contract_and_localize_only_human_output()
             serde_json::json!({"recording":status})
         );
     }
-    for locale in [Locale::ZhCn, Locale::Ru] {
+    for locale in [Locale::ZhCn, Locale::Ru, Locale::De] {
         let output = ipc_command(
             "record",
             &["status", "--locale", locale.tag()],

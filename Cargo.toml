@@ -1,6 +1,6 @@
 [package]
 name = "deskdive"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Native Rust real-time voice and vision desktop control agent"
@@ -28,6 +28,7 @@ cosmic-text = "0.19"
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 csv = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"] }

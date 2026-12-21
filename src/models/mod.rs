@@ -41,6 +41,10 @@ pub trait Speech: Send + Sync {
 }
 
 pub trait Brain: Send + Sync {
+    fn supports_pointing(&self) -> bool {
+        false
+    }
+
     /// A routed provider sets the per-turn budget. Unbound brains use the owner's default.
     fn turn_timeout(&self) -> Option<Duration> {
         None
@@ -209,6 +213,13 @@ pub enum BrainInput {
     Observation {
         observation: Observation,
         scene_revision: u64,
+    },
+    /// An epoch-bound view of an existing clean observation. None clears the cue.
+    Pointing {
+        epoch: brain::PromptEpoch,
+        observation: Observation,
+        scene_revision: u64,
+        cue: crate::control::PointingCue,
     },
     ToolResult {
         command_id: String,

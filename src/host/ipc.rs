@@ -1,4 +1,7 @@
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 
 use futures::{TryFutureExt, future::BoxFuture};
 
@@ -15,11 +18,21 @@ use crate::{
 #[derive(Clone)]
 pub struct IpcHost {
     ipc: Arc<dyn DaemonIpc>,
+    submit_peer: Arc<Mutex<SubmitPeer>>,
+}
+
+#[derive(Default)]
+struct SubmitPeer {
+    nonce: Option<uuid::Uuid>,
+    options: Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl IpcHost {
     pub fn new(ipc: Arc<dyn DaemonIpc>) -> Self {
-        Self { ipc }
+        Self {
+            ipc,
+            submit_peer: Default::default(),
+        }
     }
 
     /// Only an absent listener permits starting a standalone owner.
@@ -40,7 +53,26 @@ impl IpcHost {
     }
 
     async fn request(&self, request: IpcRequest) -> Result<IpcResponse, HostError> {
-        self.check_reply(self.ipc.request(request).await).await
+        let submitting = matches!(
+            request,
+            IpcRequest::Submit { .. } | IpcRequest::SubmitWithOptions { .. }
+        );
+        let reply = self.ipc.request(request).await;
+        if submitting
+            && let Err(error) = &reply
+            && matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            )
+        {
+            return Err(HostError::Unavailable(format!(
+                "IPC submission reply lost ({error}). Outcome unknown. Check status before retrying."
+            )));
+        }
+        self.check_reply(reply).await
     }
 
     async fn check_reply(&self, reply: io::Result<IpcResponse>) -> Result<IpcResponse, HostError> {
@@ -108,6 +140,32 @@ impl IpcHost {
         .map_err(|e| HostError::Unavailable(e.to_string()))
     }
 
+    pub async fn daemon_status(&self) -> Result<crate::daemon::DaemonStatus, HostError> {
+        match self.request(IpcRequest::StatusCurrent).await? {
+            IpcResponse::Status(status) => {
+                let Some(instance) = status
+                    .instance
+                    .as_ref()
+                    .filter(|i| i.protocol_version == IPC_PROTOCOL_VERSION)
+                else {
+                    return Err(HostError::ProtocolMismatch(format!(
+                        "Upgrade daemon to IPC v{IPC_PROTOCOL_VERSION}"
+                    )));
+                };
+                // Each request reconnects. The same endpoint can now belong to an older daemon.
+                let mut peer = self.submit_peer.lock().unwrap();
+                if peer.nonce != Some(instance.nonce) {
+                    peer.nonce = Some(instance.nonce);
+                    peer.options = Arc::default();
+                }
+                Ok(status)
+            }
+            _ => Err(HostError::Unavailable(
+                "Unexpected IPC status response".into(),
+            )),
+        }
+    }
+
     /// Session controls and older v2 daemons only acknowledge acceptance.
     pub async fn command(&self, request: IpcRequest) -> Result<Option<CommandOutcome>, HostError> {
         if !matches!(
@@ -128,24 +186,7 @@ impl IpcHost {
 
 impl Host for IpcHost {
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>> {
-        Box::pin(async move {
-            match self.request(IpcRequest::Status).await? {
-                IpcResponse::Status(status) => {
-                    if status
-                        .instance
-                        .is_none_or(|i| i.protocol_version != IPC_PROTOCOL_VERSION)
-                    {
-                        return Err(HostError::ProtocolMismatch(format!(
-                            "Upgrade daemon to IPC v{IPC_PROTOCOL_VERSION}"
-                        )));
-                    }
-                    Ok(status.session)
-                }
-                _ => Err(HostError::Unavailable(
-                    "Unexpected IPC status response".into(),
-                )),
-            }
-        })
+        Box::pin(async move { Ok(self.daemon_status().await?.session) })
     }
 
     fn observe(
@@ -223,6 +264,60 @@ impl Host for IpcHost {
                 IpcResponse::Submitted(outcome) => Ok(outcome),
                 _ => Err(HostError::ProtocolMismatch(
                     "Expected a typed IPC v2 submission outcome".into(),
+                )),
+            }
+        })
+    }
+
+    fn submit_with_options(
+        &self,
+        owner: Option<GrantOwner>,
+        envelope: Envelope,
+        update: Update,
+        options: super::SubmitOptions,
+    ) -> BoxFuture<'_, Result<super::SubmitReply, HostError>> {
+        Box::pin(async move {
+            if options == super::SubmitOptions::default() {
+                return Ok(super::SubmitReply {
+                    outcome: self.submit(owner, envelope, update).await?,
+                    observation: None,
+                });
+            }
+            options.validate(owner, &update)?;
+            let supported = self.submit_peer.lock().unwrap().options.clone();
+            supported
+                .get_or_try_init(|| async {
+                    match self.ipc.request(IpcRequest::SubmitCapabilities).await {
+                        Ok(IpcResponse::SubmitCapabilities { options: true }) => Ok(()),
+                        Err(error)
+                            if !matches!(
+                                error.kind(),
+                                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                            ) =>
+                        {
+                            Err(HostError::Unavailable(format!(
+                                "Submission capability check failed ({error}). No action sent."
+                            )))
+                        }
+                        _ => Err(HostError::Unavailable(
+                            "Submission options unsupported by daemon. No action sent.".into(),
+                        )),
+                    }
+                })
+                .await?;
+            // A lost reply is uncertain. Never fall back to Submit after dispatch.
+            match self
+                .request(IpcRequest::SubmitWithOptions {
+                    envelope,
+                    update,
+                    owner,
+                    options,
+                })
+                .await?
+            {
+                IpcResponse::SubmittedWithOptions(reply) => Ok(reply),
+                _ => Err(HostError::ProtocolMismatch(
+                    "Expected IPC v2 submission with options".into(),
                 )),
             }
         })

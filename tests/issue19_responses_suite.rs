@@ -2,12 +2,12 @@ use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
+    config::{AppConfig, EnvFileStore},
     control::{Action, Envelope, ResultMsg, Update},
     desktop::{Observation, Rect},
     models::{
         Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, ProfileConfig, SpeechEvent, brain,
-        routing::{RoutingConfig, build_models},
-        speech,
+        routing::{RoutingConfig, build_models, build_models_for_app},
     },
 };
 use futures::{SinkExt, StreamExt, TryStreamExt, stream};
@@ -161,6 +161,58 @@ fn prompt(text: &str) -> Input<BrainInput> {
     stream::iter([BrainInput::Text(text.into())]).boxed()
 }
 
+fn routed_config(listener: &TcpListener) -> AppConfig {
+    AppConfig::from_toml_str(&format!(
+        r#"
+        version = 1
+        [routing]
+        brain = "eye"
+        speech = "voice"
+        [providers.eye]
+        kind = "openai-responses"
+        endpoint = "http://{addr}/v1"
+        model = "fixture"
+        http_headers.X-Project = "visual"
+        vision_max_edge = 1568
+        [providers.voice]
+        kind = "openai-stt"
+        endpoint = "http://{addr}/v1"
+        model = "fixture"
+        transcription_language = "pt-BR"
+        [providers.auto]
+        kind = "openai-stt"
+        endpoint = "http://{addr}/v1"
+        model = "fixture"
+        "#,
+        addr = listener.local_addr().unwrap()
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn routed_responses_sends_public_headers_and_never_enlarges_the_screen() {
+    let listener = bind().await;
+    let brain = build_models_for_app(&routed_config(&listener), &EnvFileStore::new("unused"))
+        .unwrap()
+        .brain;
+    for (id, (width, height), size) in [(1, (1600, 900), (1568, 882)), (2, (120, 240), (120, 240))]
+    {
+        let server = async {
+            let (socket, head, body) = request(&listener).await;
+            assert!(head.starts_with("POST /v1/responses HTTP/1.1"));
+            assert_eq!(head.matches("x-project: visual\r\n").count(), 1);
+            assert!(!head.contains("authorization:"));
+            assert!(!String::from_utf8_lossy(&body).contains("pt-BR"));
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let user = body["input"].as_array().unwrap().last().unwrap();
+            assert_frame(&user["content"][1], size);
+            sse(socket, &[json!({"type":"response.completed"})]).await;
+        };
+        let inputs = vec![frame(id, width, height), BrainInput::Text("look".into())];
+        tokio::join!(server, run(brain.as_ref(), inputs));
+    }
+}
+
 #[tokio::test]
 async fn http_errors_include_only_filtered_codes_or_types_after_the_status() {
     let listener = bind().await;
@@ -261,37 +313,56 @@ async fn http_errors_include_only_filtered_codes_or_types_after_the_status() {
 
 #[tokio::test]
 async fn transcription_still_retries_when_the_stream_rejection_contains_json() {
+    use deskdive::models::{Catalog, RoutePlan};
     let listener = bind().await;
-    let mut config = profile(&listener);
-    config.adapter = "openai-stt".into();
-    let model = speech::build(&config, None).unwrap();
-    let server = tokio::spawn(async move {
-        let (socket, _, _) = request(&listener).await;
-        respond(
-            socket,
-            "422 Unprocessable Content",
-            "application/json",
-            r#"{"error":{"code":"unsupported_stream"}}"#,
-        )
-        .await;
-        let (socket, _, body) = request(&listener).await;
-        assert!(!String::from_utf8_lossy(&body).contains("name=\"stream\""));
-        respond(socket, "200 OK", "application/json", r#"{"text":"heard"}"#).await;
-    });
-    let events = model
-        .open(context(), stream::iter([vec![1000]]).boxed())
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        events,
-        [
-            SpeechEvent::SpeechStarted,
-            SpeechEvent::Final("heard".into()),
-            SpeechEvent::SpeechEnded
-        ]
-    );
-    server.await.unwrap();
+    let mut app = routed_config(&listener);
+    for (provider, locale, hinted) in [("voice", "de", true), ("auto", "ja", false)] {
+        app.routing.speech = provider.into();
+        let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+        app.ui.locale = Some(locale.into());
+        // Binding must use the resolved hint even if provider settings change later.
+        app.providers
+            .get_mut(provider)
+            .unwrap()
+            .transcription_language = Some("it".into());
+        let models = plan.bind(&app, &EnvFileStore::new("unused"), None).unwrap();
+        let server = async {
+            for (streaming, status, reply) in [
+                (
+                    true,
+                    "422 Unprocessable Content",
+                    r#"{"error":{"code":"unsupported_stream"}}"#,
+                ),
+                (false, "200 OK", r#"{"text":"heard"}"#),
+            ] {
+                let (socket, head, body) = request(&listener).await;
+                assert!(head.starts_with("POST /v1/audio/transcriptions "));
+                assert!(!head.contains("x-project:"));
+                let fields = String::from_utf8_lossy(&body);
+                assert_eq!(fields.contains("name=\"stream\""), streaming);
+                assert_eq!(
+                    fields.matches("name=\"language\"").count(),
+                    usize::from(hinted)
+                );
+                if hinted {
+                    assert!(fields.contains("name=\"language\"\r\n\r\npt-BR\r\n"));
+                }
+                respond(socket, status, "application/json", reply).await;
+            }
+        };
+        let speech = models
+            .speech
+            .open(context(), stream::iter([vec![1000]]).boxed());
+        let ((), events) = tokio::join!(server, speech.try_collect::<Vec<_>>());
+        assert_eq!(
+            events.unwrap(),
+            [
+                SpeechEvent::SpeechStarted,
+                SpeechEvent::Final("heard".into()),
+                SpeechEvent::SpeechEnded
+            ]
+        );
+    }
 }
 
 #[tokio::test]

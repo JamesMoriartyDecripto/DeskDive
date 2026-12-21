@@ -24,7 +24,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.1"><img alt="Release v0.4.1" src="https://img.shields.io/badge/release-v0.4.1-D94E28?style=flat-square"></a>
+  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.4.2"><img alt="Release v0.4.2" src="https://img.shields.io/badge/release-v0.4.2-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="skills/deskdive/SKILL.md"><img alt="支持 Claude Code、Codex、OpenCode、Cursor" src="https://img.shields.io/badge/works%20with-Claude%20Code%20|%20Codex%20|%20OpenCode%20|%20Cursor-111214?style=flat-square"></a>
@@ -68,17 +68,17 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 官方预编译包与 `SHA256SUMS` 仅发布在 [GitHub Releases](https://github.com/lymvista/DeskDive/releases)，并通过 [lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/zh/) 提供索引。第三方下载站及社区维护的软件源均与本项目无隶属关系，版本可能滞后；安装前请对照官方 `SHA256SUMS` 校验。
 
 <details>
-<summary>v0.4.1 预编译包下载与各平台首次运行说明</summary>
+<summary>v0.4.2 预编译包下载与各平台首次运行说明</summary>
 
 | 平台 | 压缩包（附 `SHA256SUMS`） | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**：二进制尚未做 Authenticode 签名。校验 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.1/SHA256SUMS) 后，如出现 SmartScreen 提示，可点击「更多信息 -> 仍要运行」。
+- **Windows**：二进制尚未做 Authenticode 签名。校验 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS) 后，如出现 SmartScreen 提示，可点击「更多信息 -> 仍要运行」。
 - **macOS**：校验后执行 `xattr -d com.apple.quarantine "$(command -v deskdive)"`，再授予「录屏」和「辅助功能」权限。详见 [docs/macos.md](docs/macos.md)。
 - **Linux X11 / Wayland**：发行包已启用 `--features wayland`，构建基线为 `GLIBC 2.39`（Ubuntu 24.04）。KDE Plasma 用户需先执行一次 `deskdive register`。详见 [docs/wayland.md](docs/wayland.md)。
 
@@ -90,7 +90,7 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 
 | 使用方式 | 起始命令 | 功能说明 |
 | --- | --- | --- |
-| **独立运行** | `deskdive ui`<br>`deskdive run --text-only` | 首次三步配置向导、7 种界面语言（含俄语）、四视图终端控制台（实时、模型、记录、系统），支持可选本地录屏及语音/文本控制桌面。 |
+| **独立运行** | `deskdive ui`<br>`deskdive run --text-only` | 首次三步配置向导、8 种界面语言（含德语、俄语）、四视图终端控制台（实时、模型、记录、系统），支持可选本地录屏及语音/文本控制桌面。 |
 | **接入 Coding Agent (MCP)** | `deskdive connect claude-code`<br><sub>也支持 `codex`、`opencode`、`cursor`、`antigravity`</sub> | 注册 `deskdive mcp` 且不改动现有提供商配置，提供 6 个工具：`desktop_observe`、`desktop_act`、`overlay_annotate`、`session_status`、`session_resume`、`session_stop`。 |
 | **CLI 与本地 ACP** | `deskdive doctor --json`<br>`deskdive uplink list` | 19 个支持 `--json` 的子命令（`provider`、`credential`、`daemon`、`session`、`record`、`memory`、`usage`、`history`），支持接入本机 `qwen`、`gemini`、`claude-agent-acp`、`codex-acp`、`qodercli`。 |
 
@@ -132,7 +132,7 @@ DeskDive 分为四层：交互入口层（`ui`、`cli`、`mcp`、`uplink`、原�
 | **模型支持** | 任意模型，五个角色可独立配置 | 仅限 OpenAI 模型 |
 | **支持平台** | Linux（X11 和 Wayland）、macOS、Windows | macOS 与 Windows ChatGPT 桌面端（无 Linux） |
 | **分发与成本** | 单个 ~10–14 MB 可执行文件；本地零费用或自带 Key | ChatGPT Pro（`$100–$500/月`）或 Business Premium（`$125/月`）；Plus / Business Standard 限时每周 1 小时试用到 2027 年 1 月 2 日 |
-| **接入形态** | TUI（7 种语言）、19 个 CLI（`--json`）、MCP、本地 ACP | 消费级桌面界面 |
+| **接入形态** | TUI（8 种语言）、19 个 CLI（`--json`）、MCP、本地 ACP | 消费级桌面界面 |
 
 *对比信息核对截至 2026 年 12 月 20 日。*
 
@@ -155,4 +155,4 @@ DeskDive 分为四层：交互入口层（`ui`、`cli`、`mcp`、`uplink`、原�
 
 - **专题文档**：[架构与扩展](docs/architecture.md) · [配置指南（`v1` 与 `v0.3` 迁移）](docs/configuration.md) · [CLI、TUI 与 ACP](docs/cli-and-tui.md) · [基准与说明](docs/benchmarks.md) · [macOS](docs/macos.md) · [Wayland 与 X11](docs/wayland.md)
 - **站点与 AI 索引**：[官网](https://lymvista.github.io/DeskDive/zh/) · [v0.4.0 架构说明（7 语种）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](skills/deskdive/SKILL.md)
-- **社区与治理**：[Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [代码签名策略](SECURITY.md#code-signing-policy) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)
+- **社区与治理**：[Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](ACCESSIBILITY.md) · [SECURITY.md](SECURITY.md) · [代码签名策略](SECURITY.md#code-signing-policy) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

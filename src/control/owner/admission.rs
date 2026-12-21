@@ -1,5 +1,6 @@
 use super::{Action, ControlError, Duration, Reason, Target, Update, Work, gate};
 use crate::control::ExecutionMode;
+use crate::desktop::{InterventionSource, TextEntryEvidence};
 use crate::models::{
     ModelError, RiskEscalation, RiskInput,
     motor::{is_explicit, is_explicit_query},
@@ -97,7 +98,26 @@ impl SafetyAdmission {
         if self.repeated {
             return Ok(AdmissionDecision::RepeatBlocked);
         }
-        let floor = if mode == ExecutionMode::StepConfirm {
+        let entry = if gate::protected_entry(update)
+            && work
+                .desktop
+                .capabilities()
+                .intervention
+                .is_some_and(|monitor| monitor.source == InterventionSource::QuartzEventTap)
+        {
+            match work.wait(work.desktop.text_entry_evidence()).await? {
+                TextEntryEvidence::Clear => Some(TextEntryEvidence::Clear),
+                focus @ TextEntryEvidence::UnknownFocus { .. } => Some(focus),
+                TextEntryEvidence::Protected | TextEntryEvidence::Unavailable => {
+                    return Ok(AdmissionDecision::Block("Text entry blocked".into()));
+                }
+            }
+        } else {
+            None
+        };
+        let floor = if mode == ExecutionMode::StepConfirm
+            || matches!(entry, Some(TextEntryEvidence::UnknownFocus { .. }))
+        {
             true
         } else if gate::single_backspace(update) {
             !gate::editable(&work.capture(work.capture_request.clone()).await?)
@@ -141,6 +161,7 @@ impl SafetyAdmission {
         } else {
             work.decider_calls_saved += 1;
         }
+        work.entry = entry;
         Ok(AdmissionDecision::Review {
             review_id: self.review_id,
         })

@@ -21,6 +21,8 @@ pub fn normalize_v03(config: &RoutingConfig) -> Result<AppConfig, ModelError> {
                         api_key_env: p.api_key_env.clone(),
                         thinking: p.thinking,
                         reasoning_effort: p.reasoning_effort.clone(),
+                        timeout_secs: p.timeout_secs,
+                        vision_max_edge: p.vision_max_edge,
                         ..Default::default()
                     },
                 )
@@ -50,6 +52,25 @@ pub fn to_routing_config(
     store: Option<&dyn CredentialsStore>,
 ) -> Result<RoutingConfig, ModelError> {
     app.validate()?;
+    for (role, route) in app.routing.iter() {
+        let Some(provider) = app.providers.get(route.provider()) else {
+            continue;
+        };
+        let options = match (
+            !provider.http_headers.is_empty(),
+            provider.transcription_language.is_some(),
+        ) {
+            (false, false) => continue,
+            (true, false) => "http_headers",
+            (false, true) => "transcription_language",
+            (true, true) => "http_headers and transcription_language",
+        };
+        if app.active_provider(role, route)?.is_some() {
+            return Err(ModelError::Config(format!(
+                "The {role} provider requires v1 routing for {options}"
+            )));
+        }
+    }
     let mut profiles = app
         .providers
         .iter()

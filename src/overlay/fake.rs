@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{
-    native::{Animation, Chrome, Events, PanelEvents},
+    native::{Animation, Chrome, Events, PanelEvents, UiInput},
     render::Renderer,
     *,
 };
@@ -38,6 +38,7 @@ impl Overlay for NoopOverlay {
 struct State {
     scene: Option<Scene>,
     presentation: HudPresentation,
+    notice: Option<crate::i18n::MsgKey>,
     hides: usize,
     options: HudOptions,
     chrome: Chrome,
@@ -91,15 +92,30 @@ impl FakeOverlay {
         let mut state = self.state.lock().unwrap();
         state.live = live;
         state.chrome.invalidate();
+        if state
+            .scene
+            .as_ref()
+            .is_some_and(|s| s.bounds != scene.bounds)
+        {
+            state.chrome.cancel_drag();
+        }
         if matches!(scene.pill, PillState::Listening | PillState::Running)
             && state.scene.as_ref().is_none_or(|s| s.pill != scene.pill)
         {
             state.chrome.motion.done = None;
         }
         if !Chrome::allows_panel(&scene.pill, &context.presentation) {
+            state.chrome.cancel_drag();
             state.chrome.close();
             state.chrome.motion.done = None;
         }
+        state.notice = match scene.pill {
+            PillState::Paused => context
+                .pause_cause
+                .map(crate::control::PauseCause::message_key),
+            PillState::Running => context.notice,
+            _ => None,
+        };
         state.scene = Some(scene);
         state.presentation = context.presentation;
     }
@@ -137,7 +153,45 @@ impl FakeOverlay {
         }
     }
 
+    /// A click-only backend supplies local bitmap coordinates.
     pub fn click(&self, x: i32, y: i32) {
+        self.down(x, y, false);
+    }
+
+    /// Press, motion and release use global physical pixels.
+    pub fn press(&self, x: i32, y: i32) {
+        self.down(x, y, true);
+    }
+
+    pub fn motion(&self, x: i32, y: i32) {
+        self.pointer(UiInput::Motion(x, y));
+    }
+
+    pub fn release(&self, x: i32, y: i32) {
+        self.pointer(UiInput::Release(x, y));
+    }
+
+    pub fn cancel_drag(&self) {
+        self.state.lock().unwrap().chrome.cancel_drag();
+    }
+
+    pub fn focus_lost(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.chrome.cancel_drag();
+        state.chrome.close();
+    }
+
+    fn pointer(&self, input: UiInput) {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            options, chrome, ..
+        } = &mut *state;
+        if let Some(anchor) = chrome.pointer(&input, options) {
+            self.actions.send(PanelAction::SetHudAnchor(anchor));
+        }
+    }
+
+    fn down(&self, x: i32, y: i32, global: bool) {
         let mut state = self.state.lock().unwrap();
         if state.hides != 0 {
             return;
@@ -147,38 +201,59 @@ impl FakeOverlay {
             chrome,
             scene: Some(scene),
             presentation,
+            notice,
             live,
             ..
         } = &mut *state
         else {
             return;
         };
-        if chrome.uses_companion(&scene.pill, presentation, *live, options) {
+        let allowed = Chrome::allows_panel(&scene.pill, presentation);
+        if global && !allowed {
+            return;
+        }
+        let mut options = options.clone();
+        if notice.is_some() {
+            options.style = crate::config::HudStyle::Pill;
+        }
+        let options = &options;
+        let mut layout = PillLayout::layout(
+            scene,
+            scene.bounds,
+            options.clone(),
+            presentation,
+            &mut render::font_system(),
+            true,
+            *notice,
+        );
+        chrome.configure(&scene.pill, presentation, *live, options, &mut layout);
+        if chrome.compact {
             let g = companion::CompanionGeometry::docked(
                 scene.bounds,
                 options.anchor,
-                options.scale.unwrap_or(1.),
+                layout.scale,
                 chrome.motion.pose(Instant::now()),
             );
-            if chrome.resolved_style(options.style) == crate::config::HudStyle::Companion
-                && g.local(g.interactive_region).contains(x, y)
-            {
-                chrome.toggle(&options.skin);
-            }
-            return;
+            layout.bounds = g.surface_bounds;
+            layout.orb = g.local(g.interactive_region);
         }
-        let layout = PillLayout::live(scene, scene.bounds, options.clone(), presentation);
+        let local = if global {
+            layout.local_point((x, y))
+        } else {
+            (x, y)
+        };
         if let Some(event) = layout.hit_test(
             &scene.pill,
-            x,
-            y,
+            local.0,
+            local.1,
             Instant::now(),
             crate::desktop::InputSource::Physical,
         ) {
+            chrome.cancel_drag();
             chrome.close();
             self.emit(event);
-        } else if Chrome::allows_panel(&scene.pill, presentation) && layout.contains(x, y) {
-            chrome.toggle(&options.skin);
+        } else if allowed {
+            chrome.body_press(&layout, local, global.then_some((x, y)), &options.skin);
         }
     }
 
@@ -192,6 +267,7 @@ impl FakeOverlay {
             chrome,
             scene: Some(scene),
             presentation,
+            notice,
             live,
             ..
         } = &mut *state
@@ -200,12 +276,19 @@ impl FakeOverlay {
         };
         let mut renderer = Renderer::new();
         chrome.loaded();
-        let mut layout = PillLayout::live_with_fonts(
+        let mut options = options.clone();
+        if notice.is_some() {
+            options.style = crate::config::HudStyle::Pill;
+        }
+        let options = &options;
+        let mut layout = PillLayout::layout(
             scene,
             scene.bounds,
             options.clone(),
             presentation,
             &mut renderer.fonts,
+            true,
+            *notice,
         );
         chrome.configure(&scene.pill, presentation, *live, options, &mut layout);
         let canvas = renderer.annotations(scene, scene.bounds, presentation, layout.scale)?;
@@ -314,6 +397,12 @@ impl Overlay for FakeOverlay {
         })
     }
 
+    fn is_visible_surface(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.hides == 0
+            && state.chrome.resolved_style(state.options.style) != crate::config::HudStyle::TrayOnly
+    }
+
     fn supports_confirmation(&self) -> bool {
         true
     }
@@ -373,7 +462,9 @@ impl Overlay for FakeOverlay {
     }
     fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async move {
-            self.state.lock().unwrap().hides += 1;
+            let mut state = self.state.lock().unwrap();
+            state.chrome.cancel_drag();
+            state.hides += 1;
             Ok(())
         })
     }

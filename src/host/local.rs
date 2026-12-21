@@ -14,7 +14,7 @@ use crate::{
         ControlError, ControlHandle, ControlStatus, Envelope, GrantOwner, ResultMsg,
         SessionResetOutcome, SessionResetReason, SessionState, Update,
     },
-    desktop::{CaptureRequest, Observation, Rect},
+    desktop::{CaptureRequest, FRAME_HISTORY_BYTES, Observation, Rect},
 };
 
 #[derive(Clone, Debug)]
@@ -68,7 +68,7 @@ impl LocalHost {
 
 impl Host for LocalHost {
     fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>> {
-        Box::pin(async move { Ok(self.control.client_status().await?) })
+        Box::pin(async move { Ok(self.control.client_status().await?.0) })
     }
 
     fn observe(
@@ -134,12 +134,34 @@ impl Host for LocalHost {
         update: Update,
     ) -> BoxFuture<'_, Result<SubmissionOutcome, HostError>> {
         Box::pin(async move {
+            Ok(self
+                .submit_with_options(owner, envelope, update, super::SubmitOptions::default())
+                .await?
+                .outcome)
+        })
+    }
+
+    fn submit_with_options(
+        &self,
+        owner: Option<GrantOwner>,
+        envelope: Envelope,
+        update: Update,
+        options: super::SubmitOptions,
+    ) -> BoxFuture<'_, Result<super::SubmitReply, HostError>> {
+        Box::pin(async move {
+            options.validate(owner, &update)?;
             // An omitted wire owner must never bypass the execution grant.
-            let res = self
+            let mut res = self
                 .control
-                .submit_with_owner(owner.unwrap_or(GrantOwner::Cli), envelope, update)
+                .submit_with_options(
+                    Some(owner.unwrap_or(GrantOwner::Cli)),
+                    envelope,
+                    update,
+                    options,
+                )
                 .await;
-            match res {
+            let frame = res.as_mut().ok().and_then(|(_, frame)| frame.take());
+            let outcome = match res {
                 Err(ControlError::Busy(holder)) => Err(HostError::Busy(holder)),
                 Err(ControlError::Blocked(state)) => {
                     Ok(SubmissionOutcome::Rejected(Rejection::Blocked(state)))
@@ -156,16 +178,34 @@ impl Host for LocalHost {
                 Err(err) => Ok(SubmissionOutcome::Rejected(Rejection::Failed(
                     err.to_string(),
                 ))),
-                Ok(msg) => {
+                Ok((msg, _)) => {
                     let (pending, state) = if matches!(msg, ResultMsg::Nack { .. }) {
-                        let st = self.control.client_status().await?;
+                        let (st, _) = self.control.client_status().await?;
                         (st.review_id, st.state)
                     } else {
                         (None, SessionState::Ready)
                     };
                     Ok(SubmissionOutcome::from_result(msg, pending, state))
                 }
-            }
+            }?;
+            // Bound optional feedback before encoding, without losing the applied outcome.
+            let observation = if options.return_observation
+                && matches!(outcome, SubmissionOutcome::Applied { .. })
+                && let Some(frame) = frame
+                && frame.frame.len() <= FRAME_HISTORY_BYTES
+            {
+                let encodes = self.jpeg_encodes.clone();
+                tokio::task::spawn_blocking(move || encode(frame, None, &encodes))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            Ok(super::SubmitReply {
+                outcome,
+                observation,
+            })
         })
     }
 

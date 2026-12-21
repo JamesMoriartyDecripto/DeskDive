@@ -257,7 +257,13 @@ impl Coordinator {
         self.status.send_modify(|s| s.state = State::Stopping);
         self.unsubscribe();
         let outcome = active.session.stop();
-        let file = if outcome.is_ok() {
+        // Windows signals ready only after writing a frame and returns
+        // CleanUnsupported on a later loss only if the writer finalized.
+        let clean_prefix = !self.status.borrow().include_hud
+            && outcome
+                .as_ref()
+                .is_err_and(|e| e.code == Code::CleanUnsupported);
+        let file = if outcome.is_ok() || clean_prefix {
             Some(active.file.finalize().inspect_err(|e| self.fail(e))?)
         } else {
             let _ = fs::remove_file(active.file.temp_path());

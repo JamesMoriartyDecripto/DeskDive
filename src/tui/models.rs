@@ -1378,14 +1378,16 @@ impl Models {
                 for (i, name) in self.cfg.providers.keys().enumerate() {
                     let source = t(self.sources[name]);
                     let name = ui.safe(name);
-                    let gap = body
-                        .width
-                        .saturating_sub(name.width() + source.width() + 2)
-                        .max(2);
-                    body.item(
-                        i == self.selected,
-                        format!("{name}{}{source}", " ".repeat(gap)),
-                    );
+                    let gap = body.width.saturating_sub(name.width() + source.width() + 2);
+                    if gap >= 2 {
+                        body.item(
+                            i == self.selected,
+                            format!("{name}{}{source}", " ".repeat(gap)),
+                        );
+                    } else {
+                        body.item(i == self.selected, name);
+                        body.push(format!("  {source}"));
+                    }
                 }
                 body.item(self.selected == n, format!("a  {}", t(K::ModelsAdd)));
                 body.blank();

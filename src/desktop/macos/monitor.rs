@@ -7,13 +7,41 @@ unsafe extern "C" {
     fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, once: u8) -> i32;
 }
 
+fn button_on_overlay(
+    state: &HudState,
+    source: InputSource,
+    target: i64,
+    recipient: i64,
+    point: CGPoint,
+) -> bool {
+    use filter::Hit;
+    let Some(hud) = state.visible else {
+        return false;
+    };
+    if state.show_pending || !hud.ids_complete {
+        return false;
+    }
+    let hit = if hud.panel.is_some_and(|rect| rect.contains(&point)) {
+        Hit::Panel
+    } else if hud.pill.is_some_and(|rect| rect.contains(&point)) {
+        if hud.trusted_pill {
+            Hit::TrustedPill
+        } else {
+            Hit::Pill
+        }
+    } else {
+        Hit::Outside
+    };
+    filter::button_on_overlay(source, hud.ids, target, recipient, hit)
+}
+
 fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEvent> {
     use Event::*;
-    let source = if event.get_integer_value_field(Field::EVENT_SOURCE_USER_DATA) == marker() {
-        InputSource::Synthetic
-    } else {
-        InputSource::Physical
-    };
+    let source = filter::event_source(
+        event.get_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID),
+        event.get_integer_value_field(Field::EVENT_SOURCE_USER_DATA),
+        marker(),
+    );
     let kind = match kind {
         MouseMoved | LeftMouseDragged | RightMouseDragged | OtherMouseDragged => {
             let loc = event.location();
@@ -43,14 +71,14 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
             let target = event.get_integer_value_field(
                 Field::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
             );
-            let on_overlay = HUD.lock().unwrap().visible.is_some_and(|h| {
-                let inside = target == 0
-                    && [h.pill, h.panel]
-                        .into_iter()
-                        .flatten()
-                        .any(|p| p.contains(&event.location()));
-                filter::on_overlay(h.ids, target, inside)
-            });
+            let recipient = event.get_integer_value_field(Field::EVENT_TARGET_UNIX_PROCESS_ID);
+            let on_overlay = button_on_overlay(
+                &HUD.lock().unwrap(),
+                source,
+                target,
+                recipient,
+                event.location(),
+            );
             InputKind::Button {
                 button,
                 pressed: matches!(kind, LeftMouseDown | RightMouseDown | OtherMouseDown),
@@ -168,17 +196,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trusted_hit_tracks_quartz_points_and_hud_visibility() {
+        use core_graphics::display::CGSize;
+        let mut state = HudState::default();
+        let area = CGRect::new(&CGPoint::new(-800., 60.), &CGSize::new(300., 100.));
+        let hud = Hud {
+            ids: [1, 2, 0],
+            ids_complete: true,
+            pill: Some(area),
+            pill_surface: Some(area),
+            pill_ignoring: false,
+            trusted_pill: true,
+            panel: None,
+        };
+        let hit = |state: &HudState, x| {
+            button_on_overlay(
+                state,
+                InputSource::Physical,
+                9,
+                std::process::id().into(),
+                CGPoint::new(x, 120.),
+            )
+        };
+        state.publish(Some(hud));
+        assert!(hit(&state, -580.));
+        assert!(!hit(&state, -480.));
+        state.begin_show();
+        assert!(!hit(&state, -580.));
+        state.publish(Some(Hud {
+            ids_complete: false,
+            ..hud
+        }));
+        assert!(!hit(&state, -580.));
+        state.publish(None);
+        assert!(!hit(&state, -580.));
+    }
+
+    #[test]
     fn control_return_is_only_a_takeover_key_even_without_our_marker() {
         assert!(!MacDesktop::initial_capabilities().keyboard_confirmation);
         for code in [KeyCode::RETURN, KeyCode::ANSI_KEYPAD_ENTER] {
-            for (tag, source) in [
-                (0, InputSource::Physical),
-                (marker(), InputSource::Synthetic),
+            for (pid, tag, source) in [
+                (0, 0, InputSource::Physical),
+                (99, 0, InputSource::ExternalInjected),
+                (99, marker(), InputSource::Synthetic),
             ] {
                 // Quartz can retain the first user-data value on a reused event.
                 let device = CGEventSource::new(Source::Private).unwrap();
                 let event = CGEvent::new_keyboard_event(device, code, true).unwrap();
                 event.set_flags(Flags::CGEventFlagControl);
+                event.set_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID, pid);
                 event.set_integer_value_field(Field::EVENT_SOURCE_USER_DATA, tag);
                 let press = classify(&event, Event::KeyDown, &[]).unwrap();
                 assert_eq!(press.source, source);
@@ -198,6 +265,7 @@ mod tests {
         // Construct in memory only. No tap installation or system event posting.
         let source = CGEventSource::new(Source::Private).unwrap();
         let event = CGEvent::new_keyboard_event(source, KeyCode::ESCAPE, true).unwrap();
+        event.set_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID, 0);
         let press = classify(&event, Event::KeyDown, &[]).unwrap();
         assert_eq!(press.source, InputSource::Physical);
         assert_eq!(

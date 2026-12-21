@@ -1,7 +1,7 @@
 //! Versioned provider settings. Runtime v0.3 routing remains in `models`.
 
 use crate::{
-    control::{ActionPacing, ControlConfig, ControlValidation, ExecutionMode},
+    control::{ActionPacing, ControlConfig, ControlValidation, ExecutionMode, UnknownTextFocus},
     desktop::Rect,
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
@@ -82,6 +82,7 @@ pub struct AppConfig {
     pub version: Option<u32>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
     pub routing: RoleRoutes,
     #[serde(default)]
     pub control: ControlSettings,
@@ -91,6 +92,8 @@ pub struct AppConfig {
     pub memory: MemoryConfig,
     #[serde(default)]
     pub recording: RecordingSettings,
+    #[serde(default)]
+    pub screenshots: ScreenshotSettings,
     #[serde(default)]
     pub watch: WatchConfig,
     #[serde(default)]
@@ -107,10 +110,17 @@ impl Default for AppConfig {
             ui: UiSettings::default(),
             memory: MemoryConfig::default(),
             recording: RecordingSettings::default(),
+            screenshots: ScreenshotSettings::default(),
             watch: WatchConfig::default(),
             uplinks: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenshotSettings {
+    pub dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,10 +131,140 @@ pub enum QwenRegion {
     Singapore,
 }
 
+/// Public, route-local HTTP metadata. Authentication has a separate source.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PublicHttpHeaders(BTreeMap<String, String>);
+
+impl std::fmt::Debug for PublicHttpHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublicHttpHeaders([REDACTED])")
+    }
+}
+
+impl PublicHttpHeaders {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    fn insert(&mut self, name: &str, value: String) -> Result<(), &'static str> {
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "Invalid HTTP header name")?;
+        let name = name.as_str();
+        if reserved_http_header(name)
+            || looks_secret(name)
+            || looks_secret(&value)
+            || value.contains(char::is_control)
+            || value
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("basic"))
+        {
+            return Err("Invalid or reserved public HTTP header");
+        }
+        if self.0.insert(name.to_owned(), value).is_some() {
+            return Err("Duplicate HTTP header name");
+        }
+        Ok(())
+    }
+}
+
+fn reserved_http_header(name: &str) -> bool {
+    // Some HTTP gateways map underscores to hyphens.
+    let key = name.replace('_', "-");
+    matches!(
+        key.as_str(),
+        "host"
+            | "forwarded"
+            | "via"
+            | "origin"
+            | "referer"
+            | "expect"
+            | "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "upgrade"
+            | "www-authenticate"
+            | "cookie2"
+            | "set-cookie2"
+            | "x-http-method-override"
+            | "x-real-ip"
+    ) || key.starts_with("proxy-")
+        || key.starts_with("sec-websocket-")
+        || key.starts_with("x-forwarded-")
+        || key.ends_with("-key")
+        || key.split('-').any(|part| {
+            matches!(
+                part,
+                "authorization"
+                    | "authentication"
+                    | "auth"
+                    | "cookie"
+                    | "apikey"
+                    | "token"
+                    | "secret"
+                    | "password"
+                    | "session"
+            )
+        })
+}
+
+impl TryFrom<BTreeMap<String, String>> for PublicHttpHeaders {
+    type Error = &'static str;
+
+    fn try_from(raw: BTreeMap<String, String>) -> Result<Self, Self::Error> {
+        let mut headers = Self::default();
+        for (name, value) in raw {
+            headers.insert(&name, value)?;
+        }
+        Ok(headers)
+    }
+}
+
+// Read entries before a map deserializer can silently overwrite duplicates.
+impl<'de> Deserialize<'de> for PublicHttpHeaders {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Headers;
+        impl<'de> serde::de::Visitor<'de> for Headers {
+            type Value = PublicHttpHeaders;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("public HTTP headers")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut headers = PublicHttpHeaders::default();
+                while let Some((name, value)) = map.next_entry::<String, String>()? {
+                    headers
+                        .insert(&name, value)
+                        .map_err(serde::de::Error::custom)?;
+                }
+                Ok(headers)
+            }
+        }
+        de.deserialize_map(Headers)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "PublicHttpHeaders::is_empty")]
+    pub http_headers: PublicHttpHeaders,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
     pub region: Option<QwenRegion>,
@@ -192,6 +332,12 @@ impl Default for RoleRoutes {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlSettings {
+    pub interrupt_on_external_input: bool,
+    pub unknown_text_focus: UnknownTextFocus,
+    pub conversational_pointing: bool,
+    pub wayland_monitor: bool,
+    pub wayland_restore_token: bool,
+    pub wayland_input: bool,
     pub execution_mode: ExecutionMode,
     pub pacing: ActionPacing,
     pub wake_enabled: bool,
@@ -212,6 +358,12 @@ pub struct ControlSettings {
 impl Default for ControlSettings {
     fn default() -> Self {
         Self {
+            interrupt_on_external_input: false,
+            unknown_text_focus: UnknownTextFocus::Block,
+            conversational_pointing: false,
+            wayland_monitor: false,
+            wayland_restore_token: false,
+            wayland_input: false,
             execution_mode: ExecutionMode::default(),
             pacing: ActionPacing::default(),
             wake_enabled: false,
@@ -290,6 +442,7 @@ pub enum HudStyle {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiSettings {
+    pub share_annotations: bool,
     pub locale: Option<String>,
     pub hud_scale: Option<f32>,
     pub skin: SkinId,
@@ -349,7 +502,20 @@ fn invalid(message: &str) -> ModelError {
     ModelError::Config(message.into())
 }
 
-fn looks_secret(value: &str) -> bool {
+// Parser diagnostics can include the entire source line, including credentials.
+fn parse_error(source: &str, category: &str, span: Option<std::ops::Range<usize>>) -> ModelError {
+    let Some(span) = span else {
+        return invalid(category);
+    };
+    let line = 1 + source
+        .bytes()
+        .take(span.start)
+        .filter(|&b| b == b'\n')
+        .count();
+    ModelError::Config(format!("{category} near line {line}"))
+}
+
+pub(crate) fn looks_secret(value: &str) -> bool {
     value
         .split(|c: char| {
             c.is_whitespace()
@@ -559,6 +725,7 @@ impl ProviderConfig {
             self.endpoint.as_deref(),
             self.reasoning_effort.as_deref(),
             self.vision_detail.as_deref(),
+            self.transcription_language.as_deref(),
             cache.and_then(|c| c.prompt_cache_key.as_deref()),
             cache.and_then(|c| c.keep_alive.as_deref()),
         ]
@@ -569,6 +736,19 @@ impl ProviderConfig {
             return Err(invalid("Remove literal credentials from provider settings"));
         }
         self.validate_references()?;
+        if let Some(tag) = &self.transcription_language {
+            let mut parts = tag.split('-');
+            let language = parts.next().unwrap_or_default();
+            if !(2..=8).contains(&language.len())
+                || !language.bytes().all(|b| b.is_ascii_alphabetic())
+                || parts.any(|part| {
+                    !(1..=8).contains(&part.len())
+                        || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            {
+                return Err(invalid("Invalid transcription language tag"));
+            }
+        }
         if self.kind.trim().is_empty()
             || self.model.as_ref().is_some_and(|s| s.trim().is_empty())
             || self.vision_max_edge == Some(0)
@@ -643,6 +823,7 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             "ui",
             "memory",
             "recording",
+            "screenshots",
             "watch",
             "uplinks",
         ]
@@ -664,12 +845,12 @@ impl AppConfig {
     pub fn from_toml_str(source: &str) -> Result<Self, ModelError> {
         let doc = source
             .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| invalid("Invalid configuration TOML"))?;
+            .map_err(|e| parse_error(source, "Invalid configuration TOML", e.span()))?;
         if !is_v1(&doc) {
             return legacy::normalize_v03(&RoutingConfig::from_toml_str(source)?);
         }
-        let mut config: Self =
-            toml::from_str(source).map_err(|_| invalid("Invalid configuration fields"))?;
+        let mut config: Self = toml::from_str(source)
+            .map_err(|e| parse_error(source, "Invalid configuration fields", e.span()))?;
         config.version.get_or_insert(1);
         config.validate()?;
         Ok(config)
@@ -678,6 +859,14 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), ModelError> {
         if self.version.is_some_and(|v| v != 1) {
             return Err(invalid("Unsupported configuration version"));
+        }
+        if self
+            .screenshots
+            .dir
+            .as_ref()
+            .is_some_and(|dir| dir.to_string_lossy().trim().is_empty())
+        {
+            return Err(invalid("screenshots.dir must not be empty"));
         }
         ControlValidation::model_timeout_secs(self.control.model_timeout_secs)
             .map_err(|_| invalid("model_timeout_secs must be positive"))?;
@@ -868,7 +1057,7 @@ impl Serialize for AppConfig {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::{ser::Error, ser::SerializeStruct};
         self.validate().map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("AppConfig", 9)?;
+        let mut state = serializer.serialize_struct("AppConfig", 10)?;
         state.serialize_field("version", &self.version)?;
         state.serialize_field("providers", &self.providers)?;
         state.serialize_field("routing", &self.routing)?;
@@ -876,6 +1065,7 @@ impl Serialize for AppConfig {
         state.serialize_field("ui", &self.ui)?;
         state.serialize_field("memory", &self.memory)?;
         state.serialize_field("recording", &self.recording)?;
+        state.serialize_field("screenshots", &self.screenshots)?;
         state.serialize_field("watch", &self.watch)?;
         state.serialize_field("uplinks", &self.uplinks)?;
         state.end()

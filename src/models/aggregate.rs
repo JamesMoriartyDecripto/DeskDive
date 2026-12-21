@@ -64,6 +64,7 @@ impl Corrections {
 pub(super) struct Gateway {
     motor: MotorMode,
     blocks: bool,
+    still: bool,
     billing: Billing,
     timeout_secs: Option<u64>,
     vision_max_edge: u32,
@@ -106,9 +107,12 @@ impl Gateway {
         let key = api_key
             .filter(|k| !k.trim().is_empty())
             .ok_or_else(|| ModelError::Config("The aggregate profile needs an API key".into()))?;
+        let transport =
+            Transport::new(endpoint, Some(key), "authorization")?.with_http_headers(&billing);
         Ok(Arc::new(Gateway {
             motor: MotorMode::Unspecified,
             blocks: false,
+            still: false,
             timeout_secs: profile.timeout_secs,
             vision_max_edge: billing
                 .route()
@@ -117,7 +121,7 @@ impl Gateway {
                 .unwrap_or(u32::MAX),
             billing,
             verify_roi: None,
-            transport: Transport::new(endpoint, Some(key), "authorization")?,
+            transport,
             model: profile.model.clone(),
             usage: UsageMeter::default(),
         }))
@@ -161,6 +165,7 @@ impl Gateway {
                     client.motor,
                     ctx.execution_mode,
                     client.blocks,
+                    client.still,
                 ))
             });
             let mut request = |input: Value| {
@@ -373,7 +378,7 @@ impl Brain for Gateway {
         let edge = self.vision_max_edge;
         let inputs = input.then(move |input| async move {
             Ok(match input {
-                BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) => return Err(invalid_response()),
+                BrainInput::FlushEpoch { .. } | BrainInput::RotateEpoch(_) | BrainInput::Pointing { .. } => return Err(invalid_response()),
                 BrainInput::Text(text) => json!({"type":"text","text":text}),
                 BrainInput::Audio(pcm) => json!({"type":"audio","pcm":pcm}),
                 BrainInput::Observation {observation:o, scene_revision} => json!({
@@ -384,11 +389,16 @@ impl Brain for Gateway {
         }).boxed();
         let motor = self.motor;
         let blocks = self.blocks;
-        self.exchange(
+        let mut client = self.clone();
+        let still = super::brain::still_enabled();
+        client.still = still;
+        client.exchange(
             ctx,
             CapabilityRole::Brain,
             inputs,
-            move |ctx, value, corrections| brain_batch(ctx, motor, blocks, value, corrections),
+            move |ctx, value, corrections| {
+                brain_batch(ctx, motor, blocks, still, value, corrections)
+            },
         )
     }
 }
@@ -411,6 +421,7 @@ fn brain_batch(
     ctx: &Ctx,
     motor: MotorMode,
     blocks: bool,
+    still: bool,
     value: Value,
     corrections: &mut Corrections,
 ) -> Result<Vec<BrainEvent>, ModelError> {
@@ -451,7 +462,24 @@ fn brain_batch(
                 let update = value["update"].take();
                 let guide = ctx.execution_mode == ExecutionMode::Guide && !guide_allows(&update);
                 let restricted = guide || (!blocks && update.get("block").is_some());
-                let result = if restricted {
+                let result = if let Some(args) = update.get("save_screenshot") {
+                    if update.as_object().is_some_and(|obj| obj.len() == 1)
+                        && super::brain::history::tool_allowed(
+                            "save_screenshot",
+                            ctx.execution_mode,
+                            blocks,
+                            still,
+                        )
+                    {
+                        super::brain::tools::checked(motor, "save_screenshot", args.clone(), false)
+                            .map(|(u, _)| u)
+                    } else {
+                        Err(
+                            ModelError::Protocol(crate::control::STILL_EXPORT_UNAVAILABLE.into())
+                                .into(),
+                        )
+                    }
+                } else if restricted {
                     let reason = if guide {
                         "Guide permits inspection and annotations only"
                     } else {

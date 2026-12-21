@@ -1,4 +1,5 @@
 //! In-memory implementations of the core model, desktop, overlay, and audio traits shared by integration suites.
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -53,6 +54,7 @@ impl<T> Events<T> {
 pub struct Harness {
     pub preview_surface: FakeOverlay,
     pub input: Events<InputEvent>,
+    pub review_scroll: AtomicU64,
     pub hud: Events<OverlayEvent>,
     pub tokens: Mutex<Vec<CancellationToken>>,
     pub actuator: tokio::sync::Mutex<()>,
@@ -63,19 +65,25 @@ pub struct Harness {
     pub brain_inputs: Arc<Mutex<Vec<BrainInput>>>,
     pub goals: Mutex<Vec<MotorGoal>>,
     pub motor_events: Mutex<Option<Vec<MotorEvent>>>,
+    pub locations: Mutex<VecDeque<HudTarget>>,
     pub checks: Mutex<Vec<Check>>,
     pub capabilities: ModelCapabilities,
     pub microphones: Mutex<Vec<UnboundedSender<Pcm>>>,
     pub speech_tokens: Mutex<Vec<CancellationToken>>,
     pub captures: AtomicU64,
+    /// Explicit samples run first. Subsequent captures use the live controls below.
+    pub observations: Mutex<VecDeque<Observation>>,
     pub pixel: AtomicU8,
     pub window: AtomicU64,
     pub fail_capture: AtomicBool,
     /// Capture works, but nothing can be injected, as on native Wayland today.
     pub capture_only: AtomicBool,
     pub stall_capture: AtomicBool,
+    pub resume_capture: tokio::sync::Notify,
+    pub restore_gate: tokio::sync::Mutex<()>,
     pub stall_prompt: AtomicBool,
     pub stall_canvas: AtomicBool,
+    pub pointing_cue: Mutex<Option<NormPoint>>,
     pub applied: Mutex<Vec<(u64, Primitive)>>,
     pub scenes: Mutex<Vec<Scene>>,
     pub trace: Mutex<Vec<&'static str>>,
@@ -175,6 +183,10 @@ impl DesktopBackend for Harness {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             self.log("observe");
+            if let Some(mut observation) = self.observations.lock().unwrap().pop_front() {
+                observation.observation_id = self.captures.fetch_add(1, Ordering::Relaxed) + 1;
+                return Ok(observation);
+            }
             if self.fail_capture.load(Ordering::Relaxed)
                 || request.monitor_id.as_deref() == Some("missing")
             {
@@ -182,7 +194,7 @@ impl DesktopBackend for Harness {
             }
             if self.stall_capture.load(Ordering::Relaxed) {
                 self.log("capturing");
-                futures::future::pending::<()>().await;
+                self.resume_capture.notified().await;
             }
             let mut frame = RgbaImage::new(64, 48);
             frame.get_pixel_mut(31, 23).0[1] = self.pixel.load(Ordering::Relaxed);
@@ -239,6 +251,13 @@ impl DesktopBackend for Harness {
                 completed_at: Instant::now(),
             })
         })
+    }
+
+    fn review_scroll_owner(&self, _: &InputEvent) -> Option<u64> {
+        match self.review_scroll.load(Ordering::Relaxed) {
+            0 => None,
+            id => Some(id),
+        }
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
@@ -299,6 +318,14 @@ impl Overlay for Harness {
     }
 
     fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+        self.present_hud(scene, HudContext::default())
+    }
+
+    fn present_hud(
+        &self,
+        scene: Scene,
+        context: HudContext,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async move {
             self.log("present");
             if matches!(scene.pill, PillState::Reviewing(_))
@@ -307,10 +334,15 @@ impl Overlay for Harness {
                 self.log("drawing");
                 futures::future::pending::<()>().await;
             }
-            if !scene.shapes.is_empty() && self.stall_canvas.load(Ordering::Relaxed) {
+            if self.stall_canvas.load(Ordering::Relaxed)
+                && (context.pointing_cue.is_some()
+                    || self.pointing_cue.lock().unwrap().is_some()
+                    || !scene.shapes.is_empty())
+            {
                 self.log("canvas");
                 futures::future::pending::<()>().await;
             }
+            *self.pointing_cue.lock().unwrap() = context.pointing_cue;
             self.scenes.lock().unwrap().push(scene);
             Ok(())
         })
@@ -331,6 +363,7 @@ impl Overlay for Harness {
     fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async {
             self.log("restore");
+            let _gate = self.restore_gate.lock().await;
             Ok(())
         })
     }
@@ -382,6 +415,10 @@ impl Speech for Harness {
 }
 
 impl Brain for Harness {
+    fn supports_pointing(&self) -> bool {
+        self.capabilities.brain_video
+    }
+
     fn retire_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             self.retired.lock().unwrap().push(session_id.into());
@@ -408,6 +445,23 @@ impl Motor for Harness {
         self.tokens.lock().unwrap().push(ctx.cancellation_token);
         if let Some(events) = self.motor_events.lock().unwrap().take() {
             return stream::iter(events.into_iter().map(Ok)).boxed();
+        }
+        if matches!(goal, MotorGoal::Locate { .. })
+            && let Some(target) = self.locations.lock().unwrap().pop_front()
+        {
+            return stream::once(async move {
+                let frame = input.next().await.unwrap();
+                let (x, y) = target.point;
+                Ok(MotorEvent::Target {
+                    observation_id: frame.observation_id,
+                    point: NormPoint::from_pixel(frame.bounds, x, y).unwrap(),
+                    bounds: target.bounds,
+                })
+            })
+            .chain(stream::iter([Ok(MotorEvent::Finished {
+                status: MotorStatus::Completed,
+            })]))
+            .boxed();
         }
         if self.capabilities.continuous_motor {
             return stream::once(async move {

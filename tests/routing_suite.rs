@@ -120,6 +120,24 @@ async fn read_request_on(socket: TcpStream, role: &str) -> (TcpStream, String, V
     (socket.into_inner(), header, body)
 }
 
+fn assert_project(header: &str, expected: &str) {
+    let projects: Vec<_> = header
+        .lines()
+        .filter_map(|line| line.strip_prefix("x-project: "))
+        .collect();
+    assert_eq!(projects, [expected]);
+}
+
+fn image_size(data: &Value) -> (u32, u32) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::GenericImageView;
+    let data = data.as_str().unwrap();
+    let encoded = data.split_once(',').map_or(data, |(_, base64)| base64);
+    image::load_from_memory(&STANDARD.decode(encoded).unwrap())
+        .unwrap()
+        .dimensions()
+}
+
 async fn respond(mut socket: TcpStream, mime: &str, reply: &str) {
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -191,6 +209,115 @@ fn local_engines_keep_their_endpoint_and_credentials_across_protocols() {
             provider.api_key_env = Some("CARGO_PKG_NAME".into());
             assert_eq!(store.resolve(&provider).unwrap().1, SecretSource::EnvVar);
         }
+    }
+}
+
+#[test]
+fn ollama_credentials_follow_only_the_official_https_host() {
+    use deskdive::config::{CredentialsStore, EnvFileStore, ProviderConfig, SecretValue};
+    use deskdive::models::{
+        CapabilityRole, Catalog, CredentialRef,
+        DisclosureTier::{Cloud, Local},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(dir.path().join("env"));
+    store
+        .store("OLLAMA_API_KEY", &SecretValue::new("fixture"))
+        .unwrap();
+    let default_key = Some("OLLAMA_API_KEY");
+    for (kind, endpoint, expected, disclosure) in [
+        ("ollama", "https://ollama.com", default_key, Cloud),
+        ("ollama", "https://OLLAMA.COM:443/api", default_key, Cloud),
+        ("ollama", "http://ollama.com", None, Cloud),
+        ("ollama", "http://localhost:11434", None, Local),
+        ("ollama", "https://127.0.0.1", None, Local),
+        ("ollama", "https://[::1]", None, Local),
+        ("ollama", "https://example.test/ollama.com", None, Cloud),
+        ("ollama", "https://ollama.com.evil", None, Cloud),
+        ("ollama", "https://notollama.com", None, Cloud),
+        ("ollama", "https://api.ollama.com", None, Cloud),
+        ("openai-compat", "https://ollama.com", None, Cloud),
+    ] {
+        let provider = ProviderConfig {
+            kind: kind.into(),
+            model: Some("fixture".into()),
+            endpoint: Some(endpoint.into()),
+            ..Default::default()
+        };
+        let route = Catalog::builtin()
+            .resolve_provider("peer", &provider, CapabilityRole::Brain)
+            .unwrap();
+        assert_eq!(route.disclosure, disclosure, "{endpoint}");
+        let credential = match expected {
+            Some(var) => CredentialRef::EnvVar(var.into()),
+            None => CredentialRef::Keyless,
+        };
+        assert_eq!(route.credential, credential, "{kind} {endpoint}");
+        assert_eq!(provider.profile().credential_env(), expected, "{endpoint}");
+        let (key, _) = store.resolve(&provider).unwrap();
+        assert_eq!(key.is_some(), expected.is_some(), "{kind} {endpoint}");
+    }
+}
+
+#[test]
+fn ollama_binding_preserves_explicit_env_and_named_credentials() {
+    use deskdive::config::{AppConfig, CredentialsStore, EnvFileStore, SecretSource, SecretValue};
+    use deskdive::models::{BrainPlan, Catalog, CredentialRef, RoutePlan};
+
+    const ACCOUNT: &str = "DESKDIVE_OLLAMA_TEST_ACCOUNT";
+    let dir = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(dir.path().join("env"));
+    store
+        .store("OLLAMA_API_KEY", &SecretValue::new("default"))
+        .unwrap();
+    let mut app = AppConfig::default();
+    app.routing.brain = "peer".into();
+    app.providers.insert(
+        "peer".into(),
+        deskdive::config::ProviderConfig {
+            kind: "ollama".into(),
+            endpoint: Some("https://ollama.com".into()),
+            model: Some("fixture".into()),
+            credential_name: Some(ACCOUNT.into()),
+            ..Default::default()
+        },
+    );
+    let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+    assert!(matches!(
+        plan.bind(&app, &store, None),
+        Err(ModelError::MissingEnv { variable, .. }) if variable == ACCOUNT
+    ));
+    store.store(ACCOUNT, &SecretValue::new("named")).unwrap();
+    for (variable, source, expected) in [
+        (None, SecretSource::CredentialsFile, "named"),
+        (
+            Some("CARGO_PKG_NAME"),
+            SecretSource::EnvVar,
+            env!("CARGO_PKG_NAME"),
+        ),
+    ] {
+        app.providers.get_mut("peer").unwrap().api_key_env = variable.map(str::to_owned);
+        let legacy = deskdive::config::legacy::to_routing_config(&app, None).unwrap();
+        assert_eq!(
+            legacy.profiles["peer"].credential_env(),
+            variable.or(Some(ACCOUNT))
+        );
+        let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+        let BrainPlan::Remote(route) = &plan.brain else {
+            panic!("expected remote brain")
+        };
+        assert_eq!(
+            route.credential,
+            CredentialRef::Stored {
+                credential_name: ACCOUNT.into(),
+                env_override: variable.map(str::to_owned),
+            }
+        );
+        let (key, actual) = store.resolve(&app.providers["peer"]).unwrap();
+        assert_eq!(actual, source);
+        assert!(key.unwrap().expose() == expected);
+        plan.bind(&app, &store, None).unwrap();
     }
 }
 
@@ -291,10 +418,7 @@ async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local(
         let image = serve(&listener, "brain", "test-token", "").await;
         assert_eq!(image["type"], "observation");
         let check_image = |value: &Value| {
-            use base64::{Engine, engine::general_purpose::STANDARD};
-            let bytes = STANDARD.decode(value["jpeg"].as_str().unwrap()).unwrap();
-            let image = image::load_from_memory(&bytes).unwrap();
-            assert_eq!((image.width(), image.height()), (4, 2));
+            assert_eq!(image_size(&value["jpeg"]), (4, 2));
             assert_eq!(value["bounds"]["width"], 8);
         };
         check_image(&image["observation"]);
@@ -962,16 +1086,31 @@ async fn aggregate_websocket_stages_the_entire_frame_including_scene_limits() {
 
 #[tokio::test]
 async fn websocket_gateway_handles_duplex_brain_input_and_fences_stale_updates() {
+    use deskdive::config::{AppConfig, EnvFileStore};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("ws://{}/v1", listener.local_addr().unwrap());
-    let config =
-        RoutingConfig::from_toml_str(&gateway_config(&endpoint, "CARGO_PKG_NAME")).unwrap();
-    let bundle = build_models(&config).unwrap();
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [routing]
+        brain="gateway"
+        [providers.gateway]
+        kind="aggregate"
+        endpoint="ws://{}/v1"
+        api_key_env="CARGO_PKG_NAME"
+        http_headers.X-Project="http-only"
+        "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let bundle =
+        deskdive::models::routing::build_models_for_app(&app, &EnvFileStore::new("unused"))
+            .unwrap();
     let server = tokio::spawn(async move {
         let socket = listener.accept().await.unwrap().0;
         let mut ws = accept_hdr_async(socket, |request: &Request, response: Response| {
             assert_eq!(request.uri().path(), "/v1/brain");
             assert_eq!(request.headers()["authorization"], "Bearer deskdive");
+            assert!(!request.headers().contains_key("x-project"));
             Ok(response)
         })
         .await
@@ -1028,6 +1167,93 @@ async fn cancellation_preempts_buffered_audio_and_expired_deadlines_prevent_io()
         brain.try_next().await,
         Err(ModelError::DeadlineExceeded)
     ));
+}
+
+#[tokio::test]
+async fn routed_http_brains_send_the_selected_metadata_and_bounded_jpeg() {
+    use deskdive::config::{AppConfig, EnvFileStore};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+    for (kind, path, auth, image, reply) in [
+        (
+            "gemini-http",
+            "models/fixture:generateContent",
+            "x-goog-api-key: deskdive",
+            "/contents/0/parts/1/inlineData/data",
+            r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+        ),
+        (
+            "anthropic",
+            "messages",
+            "x-api-key: deskdive",
+            "/messages/0/content/1/source/data",
+            "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n{\"type\":\"message_stop\"}",
+        ),
+        (
+            "ollama",
+            "api/chat",
+            "authorization: Bearer deskdive",
+            "/messages/0/images/0",
+            r#"{"message":{"content":"ok"},"done":true}"#,
+        ),
+        (
+            "openai-compat",
+            "chat/completions",
+            "authorization: Bearer deskdive",
+            "/messages/0/content/1/image_url/url",
+            chat,
+        ),
+        (
+            "deepseek-chat",
+            "chat/completions",
+            "authorization: Bearer deskdive",
+            "/messages/0/content/1/image_url/url",
+            chat,
+        ),
+    ] {
+        let app = AppConfig::from_toml_str(&format!(
+            r#"
+            version=1
+            [routing]
+            brain="eye"
+            [providers.eye]
+            kind="{kind}"
+            model="fixture"
+            endpoint="http://{}/v1"
+            api_key_env="CARGO_PKG_NAME"
+            http_headers.X-Project="{kind}"
+            transcription_language="pt-BR"
+            vision_max_edge=4
+            "#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let bundle =
+            deskdive::models::routing::build_models_for_app(&app, &EnvFileStore::new("unused"))
+                .unwrap();
+        let server = async {
+            let (socket, header, body) = read_request(&listener, path).await;
+            assert_project(&header, kind);
+            assert!(header.lines().any(|line| line == auth));
+            assert!(!String::from_utf8_lossy(&body).contains("pt-BR"));
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(image_size(body.pointer(image).unwrap()), (4, 2), "{kind}");
+            respond(socket, "application/x-ndjson", reply).await;
+        };
+        let inputs = stream::iter([
+            BrainInput::Observation {
+                observation: screen(1),
+                scene_revision: 1,
+            },
+            BrainInput::Text("look".into()),
+        ])
+        .boxed();
+        let (_, events) = tokio::join!(
+            server,
+            bundle.brain.open(ctx(), inputs).try_collect::<Vec<_>>()
+        );
+        assert!(events.unwrap().contains(&BrainEvent::Finished));
+    }
 }
 
 #[tokio::test]
@@ -1870,6 +2096,7 @@ async fn app_routes_qwen_with_cached_profile_and_guide_policy() {
         model="qwen3.8-omni-flash-realtime"
         endpoint="ws://{}"
         api_key_env="CARGO_PKG_NAME"
+        http_headers.X-Project="http-only"
         cache={{cache_prompt=true,id_slot=7}}
         [control]
         execution_mode="guide"
@@ -1891,9 +2118,16 @@ async fn app_routes_qwen_with_cached_profile_and_guide_policy() {
     qwen_ctx.execution_mode = app.control.execution_mode;
     let mut output = bundle.brain.open(qwen_ctx, stream::pending().boxed());
     let server = async {
-        let mut socket = accept_async(listener.accept().await.unwrap().0)
-            .await
-            .unwrap();
+        let mut socket = accept_hdr_async(
+            listener.accept().await.unwrap().0,
+            |req: &Request, res: Response| {
+                assert_eq!(req.headers()["authorization"], "Bearer deskdive");
+                assert!(!req.headers().contains_key("x-project"));
+                Ok(res)
+            },
+        )
+        .await
+        .unwrap();
         socket
             .send(Message::text(r#"{"type":"session.created"}"#))
             .await
@@ -2345,6 +2579,9 @@ fn metered_routes(
         kind="openai-compat"
         endpoint="{endpoint}"
         model="gpt-4o"
+        http_headers.X-Project="team"
+        transcription_language="es-419"
+        vision_max_edge=4
         [routing]
         speech="p"
         brain="p"
@@ -2366,6 +2603,45 @@ fn metered_routes(
 }
 
 #[tokio::test]
+async fn speech_sends_public_headers_and_language_on_both_multipart_attempts() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bundle = metered_routes(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        deskdive::models::SessionMeter::new(None),
+    );
+    let server = async {
+        for streaming in [true, false] {
+            let (mut socket, header, body) = read_request(&listener, "audio/transcriptions").await;
+            assert_project(&header, "team");
+            let payload = String::from_utf8_lossy(&body);
+            assert!(payload.contains("name=\"language\"\r\n\r\nes-419\r\n"));
+            assert_eq!(payload.contains("name=\"stream\"\r\n\r\ntrue"), streaming);
+            if streaming {
+                socket.write_all(b"HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            } else {
+                respond(socket, "application/json", r#"{"text":"hello"}"#).await;
+            }
+        }
+    };
+    let events = bundle
+        .speech
+        .open(ctx(), stream::iter([vec![1024]]).boxed());
+    let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(server, events.try_collect::<Vec<_>>())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        result.unwrap(),
+        [
+            SpeechEvent::SpeechStarted,
+            SpeechEvent::Final("hello".into()),
+            SpeechEvent::SpeechEnded
+        ]
+    );
+}
+
+#[tokio::test]
 async fn matching_decide_and_verify_reuse_one_connection_with_distinct_usage_roles() {
     use deskdive::models::{AddressabilityVerdict, CapabilityRole, SessionMeter};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2377,16 +2653,24 @@ async fn matching_decide_and_verify_reuse_one_connection_with_distinct_usage_rol
         meter,
     );
     let server = async {
-        let (mut socket, _, _) = read_request(&listener, "chat/completions").await;
+        let (mut socket, header, body) = read_request(&listener, "chat/completions").await;
+        assert_project(&header, "team");
+        assert!(!String::from_utf8_lossy(&body).contains("es-419"));
         let reply = r#"{"verdict":"ignore","usage":{"input_tokens":2}}"#;
         socket.write_all(format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
             reply.len()
         ).as_bytes()).await.unwrap();
-        let (socket, _, _) = tokio::select! {
+        let (socket, header, body) = tokio::select! {
             request = read_request_on(socket, "chat/completions") => request,
             _ = listener.accept() => panic!("Verify opened a second connection"),
         };
+        assert_project(&header, "team");
+        assert!(!String::from_utf8_lossy(&body).contains("es-419"));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let parts = &body["messages"][0]["content"];
+        assert_eq!(image_size(&parts[1]["image_url"]["url"]), (4, 2));
+        assert_eq!(image_size(&parts[2]["image_url"]["url"]), (4, 2));
         respond(
             socket,
             "application/json",
@@ -2530,7 +2814,19 @@ async fn every_role_settles_into_the_same_session_before_the_next_attempt() {
                 serde_json::json!({"verdict":"confirmed","reason":"Done"}),
             ),
         ] {
-            let (socket, _, _) = read_request(&listener, role).await;
+            let (socket, header, body) = read_request(&listener, role).await;
+            let payload = String::from_utf8_lossy(&body);
+            assert_project(&header, "team");
+            if role == "audio/transcriptions" {
+                assert!(payload.contains("name=\"language\"\r\n\r\nes-419\r\n"));
+            } else {
+                assert!(!payload.contains("es-419"));
+                if response.get("point").is_some() {
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let url = &body["messages"][0]["content"][1]["image_url"]["url"];
+                    assert_eq!(image_size(url), (4, 2));
+                }
+            }
             let mut reply = response;
             reply["usage"] = serde_json::json!({"input_tokens":2});
             respond(socket, "application/json", &reply.to_string()).await;
@@ -2949,7 +3245,7 @@ async fn paid_speech_waits_for_commit_and_applies_the_resolved_upload_deadline()
 async fn shared_gateway_settles_the_role_of_each_operation() {
     use deskdive::{
         config::{AppConfig, EnvFileStore},
-        models::{CapabilityRole, Catalog, RoutePlan, SessionMeter},
+        models::{BrainPlan, CapabilityRole, Catalog, MotorPlan, RoutePlan, SessionMeter},
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app = AppConfig::from_toml_str(&format!(
@@ -2959,9 +3255,12 @@ async fn shared_gateway_settles_the_role_of_each_operation() {
         kind="aggregate"
         endpoint="http://{}/v1"
         api_key_env="CARGO_PKG_NAME"
+        http_headers.X-Project = "shared"
+        vision_max_edge=4
         [routing]
         speech="router"
         brain="router"
+        motor="router"
         verify="router"
     "#,
         listener.local_addr().unwrap()
@@ -2971,8 +3270,17 @@ async fn shared_gateway_settles_the_role_of_each_operation() {
     let (tx, rx) = std::sync::mpsc::channel();
     let meter = SessionMeter::new(None)
         .with_usage_sink(Arc::new(move |event| tx.send(event.role).unwrap()));
-    let models = RoutePlan::resolve(&app, &Catalog::builtin())
-        .unwrap()
+    let mut plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+    // The same provider and model can have different resolved wire settings.
+    let BrainPlan::Remote(brain) = &mut plan.brain else {
+        panic!()
+    };
+    brain.http_headers = toml::from_str("x-project = 'brain'").unwrap();
+    let MotorPlan::Remote(motor) = &mut plan.motor else {
+        panic!()
+    };
+    motor.vision_max_edge = Some(6);
+    let models = plan
         .bind(
             &app,
             &EnvFileStore::new(dir.path().join("env")),
@@ -2987,11 +3295,25 @@ async fn shared_gateway_settles_the_role_of_each_operation() {
             ),
             ("brain", r#"{"type":"finished","usage":{"input_tokens":2}}"#),
             (
+                "motor",
+                r#"{"type":"finished","status":"completed","usage":{"input_tokens":1}}"#,
+            ),
+            (
                 "verify",
                 r#"{"confirmed":{"reason":"ok"},"usage":{"input_tokens":3}}"#,
             ),
         ] {
-            let (socket, _, _) = read_request(&listener, role).await;
+            let (socket, header, body) = read_request(&listener, role).await;
+            assert_project(&header, if role == "brain" { "brain" } else { "shared" });
+            assert!(header.contains("authorization: Bearer deskdive\r\n"));
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let input = &body["input"];
+            match role {
+                "brain" => assert_eq!(image_size(&input["observation"]["jpeg"]), (4, 2)),
+                "motor" => assert_eq!(image_size(&input["observation"]["jpeg"]), (6, 3)),
+                "verify" => assert_eq!(image_size(&input["after"]["jpeg"]), (4, 2)),
+                _ => {}
+            }
             respond(socket, "application/json", reply).await;
         }
     };
@@ -3004,7 +3326,26 @@ async fn shared_gateway_settles_the_role_of_each_operation() {
             .unwrap();
         models
             .brain
-            .open(ctx(), stream::iter([BrainInput::Text("hi".into())]).boxed())
+            .open(
+                ctx(),
+                stream::iter([BrainInput::Observation {
+                    observation: screen(1),
+                    scene_revision: 1,
+                }])
+                .boxed(),
+            )
+            .try_next()
+            .await
+            .unwrap();
+        models
+            .motor
+            .run(
+                ctx(),
+                MotorGoal::Locate {
+                    query: Target::Query("File".into()),
+                },
+                stream::iter([screen(1)]).boxed(),
+            )
             .try_next()
             .await
             .unwrap();
@@ -3030,6 +3371,7 @@ async fn shared_gateway_settles_the_role_of_each_operation() {
         [
             CapabilityRole::Speech,
             CapabilityRole::Brain,
+            CapabilityRole::Motor,
             CapabilityRole::Verify
         ]
     );

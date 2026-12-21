@@ -4,16 +4,23 @@ use super::{InputShape, Rect, UiInput, display::State, surface::Role};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
     backend::ObjectId,
-    protocol::{wl_pointer, wl_seat},
+    protocol::{wl_callback, wl_pointer, wl_seat},
 };
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Position {
+    pub local: (f64, f64),
+    pub pixels: Option<Rect>,
+}
 
 #[derive(Default)]
 pub(super) struct Pointer {
     device: Option<wl_pointer::WlPointer>,
     focus: Option<ObjectId>,
-    position: (f64, f64),
+    position: Position,
+    origin: Option<Rect>,
     held: bool,
-    pub pending: Vec<(ObjectId, (f64, f64), Action)>,
+    pub pending: Vec<(ObjectId, Position, Action)>,
 }
 
 #[derive(Clone, Copy)]
@@ -27,15 +34,77 @@ pub(super) enum Action {
 }
 
 impl Pointer {
+    pub fn held_surface(&self) -> Option<&ObjectId> {
+        self.focus.as_ref().filter(|_| self.held)
+    }
+
+    pub fn before_move(&mut self, pixels: Rect) {
+        // Sway keeps reporting motion from the grab's initial origin. A button
+        // release has no coordinates, so keep the last sample's own origin too.
+        self.origin.get_or_insert(pixels);
+        self.position.pixels.get_or_insert(pixels);
+    }
+
     fn push(&mut self, action: Action) {
         if let Some(id) = &self.focus {
             self.pending.push((id.clone(), self.position, action));
         }
     }
+
+    pub fn enter(&mut self, id: ObjectId, local: (f64, f64)) {
+        self.focus = Some(id);
+        self.position = Position {
+            local,
+            pixels: None,
+        };
+        self.push(Action::Motion);
+    }
+
+    pub fn motion(&mut self, local: (f64, f64)) {
+        self.position = Position {
+            local,
+            pixels: self.origin,
+        };
+        self.push(if self.held {
+            Action::Drag
+        } else {
+            Action::Motion
+        });
+    }
+
+    pub fn button(&mut self, pressed: bool) {
+        self.held = pressed;
+        if pressed {
+            self.push(Action::Press);
+        } else {
+            self.push(Action::Release);
+            self.origin = None;
+            self.position.pixels = None;
+        }
+    }
+
     fn leave(&mut self) {
         self.push(Action::Leave);
         self.focus = None;
         self.held = false;
+        self.origin = None;
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, (ObjectId, Rect)> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        (id, pixels): &(ObjectId, Rect),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // KWin rebases motion on commit. Only samples after the sync use
+        // the new origin, even when both frames arrive in one dispatch.
+        if state.pointer.held_surface() == Some(id) {
+            state.pointer.origin = Some(*pixels);
+        }
     }
 }
 
@@ -87,19 +156,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface_x,
                 surface_y,
                 ..
-            } => {
-                p.focus = Some(surface.id());
-                p.position = (surface_x, surface_y);
-                p.push(Action::Motion);
-            }
+            } => p.enter(surface.id(), (surface_x, surface_y)),
             Motion {
                 surface_x,
                 surface_y,
                 ..
-            } => {
-                p.position = (surface_x, surface_y);
-                p.push(if p.held { Action::Drag } else { Action::Motion });
-            }
+            } => p.motion((surface_x, surface_y)),
             Leave { surface, .. } if p.focus.as_ref() == Some(&surface.id()) => p.leave(),
             Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
@@ -110,14 +172,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 button: 0x110, // Linux BTN_LEFT
                 state: WEnum::Value(button),
                 ..
-            } => {
-                p.held = button == wl_pointer::ButtonState::Pressed;
-                p.push(if p.held {
-                    Action::Press
-                } else {
-                    Action::Release
-                });
-            }
+            } => p.button(button == wl_pointer::ButtonState::Pressed),
             _ => {}
         }
     }
@@ -139,7 +194,6 @@ pub(super) fn translate(
     }
     match role {
         Role::Canvas => None,
-        Role::Pill => matches!(action, Action::Press).then_some(UiInput::PillClick(x, y)),
         Role::Panel => Some(match action {
             Action::Press => UiInput::PanelClick(x, y),
             Action::Scroll(rows) => UiInput::PanelScroll(rows),
@@ -148,11 +202,12 @@ pub(super) fn translate(
             Action::Drag => UiInput::PanelDrag(x, y, false),
             Action::Release => UiInput::PanelDrag(x, y, true),
         }),
-        Role::Companion => {
+        Role::Pill | Role::Companion => {
             let (x, y) = (bounds.x + x, bounds.y + y);
             Some(match action {
                 Action::Motion | Action::Drag => UiInput::Motion(x, y),
                 Action::Scroll(_) => return None,
+                Action::Press if role == Role::Pill => UiInput::PillPress(x, y),
                 Action::Press => UiInput::Press(x, y),
                 Action::Release => UiInput::Release(x, y),
                 Action::Leave => UiInput::Leave,

@@ -6,6 +6,7 @@ use super::{
         zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
     },
     output::Screen,
+    pointer::{Action, Pointer, Position},
     shm::Buffers,
 };
 use std::sync::{
@@ -16,8 +17,8 @@ use tiny_skia::{IntRect, Pixmap};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_callback, wl_compositor::WlCompositor, wl_region::WlRegion, wl_shm::WlShm,
-        wl_surface::WlSurface,
+        wl_callback, wl_compositor::WlCompositor, wl_display::WlDisplay, wl_region::WlRegion,
+        wl_shm::WlShm, wl_surface::WlSurface,
     },
 };
 use wayland_protocols::wp::viewporter::client::{
@@ -29,6 +30,7 @@ pub(super) struct Shell {
     shell: ZwlrLayerShellV1,
     shm: WlShm,
     viewporter: Option<WpViewporter>,
+    kwin_display: Option<WlDisplay>,
     qh: QueueHandle<State>,
 }
 
@@ -42,6 +44,12 @@ impl Shell {
             compositor: display.bind().ok_or_else(|| missing("wl_compositor"))?,
             shm: display.bind().ok_or_else(|| missing("wl_shm"))?,
             viewporter: display.bind(),
+            kwin_display: display
+                .state
+                .globals
+                .iter()
+                .any(|g| g.interface == "org_kde_plasma_shell")
+                .then(|| display.conn.display()),
             qh: display.queue.handle(),
         })
     }
@@ -187,24 +195,32 @@ impl Plane {
     pub fn input(
         &self,
         id: &wayland_client::backend::ObjectId,
-        pos: (f64, f64),
-        action: super::pointer::Action,
+        pos: Position,
+        action: Action,
     ) -> Option<super::UiInput> {
         let surface = self.surface.as_ref()?;
         if surface.wl.id() != *id {
             return None;
         }
+        let mut pixels = pos.pixels.unwrap_or(surface.pixels?);
+        let mut logical = surface.placement?.bounds;
+        if self.role == Role::Pill && matches!(action, Action::Drag | Action::Release) {
+            // A grab can span the output. Extrapolating the rounded viewport
+            // scale across it would amplify a fractional-pixel rounding error.
+            (pixels.width, pixels.height) = (self.screen.bounds.width, self.screen.bounds.height);
+            (logical.width, logical.height) = self.screen.size;
+        }
         super::pointer::translate(
             self.role,
-            surface.pixels?,
-            surface.placement?.bounds,
+            pixels,
+            logical,
             surface.input?,
-            pos,
+            pos.local,
             action,
         )
     }
 
-    pub fn prepare(&mut self, shell: &Shell, usable: Option<Rect>) -> bool {
+    pub fn prepare(&mut self, shell: &Shell, usable: Option<Rect>, pointer: &mut Pointer) -> bool {
         let surface = self
             .surface
             .get_or_insert_with(|| Surface::new(shell, &self.screen, self.role, None));
@@ -218,8 +234,41 @@ impl Plane {
         let host = self.screen.bounds;
         let logical = logical_rect(self.bounds, host, self.screen.size);
         let extent = logical_rect(usable.unwrap_or(host), host, self.screen.size);
+        let resized = surface
+            .pixels
+            .is_some_and(|p| (p.width, p.height) != (self.bounds.width, self.bounds.height));
+        // Unmapping the grabbed surface would end the compositor's implicit grab.
+        if self.role == Role::Pill
+            && !resized
+            && pointer.held_surface() == Some(&surface.wl.id())
+            && let (Some(pixels), Some(current)) = (surface.pixels, surface.placement)
+        {
+            if pixels == self.bounds {
+                return true;
+            }
+            // Rounding two edges independently can change the logical size by
+            // one at fractional scale. Keep the mapped viewport during a grab.
+            let size = current.bounds;
+            let moved = Rect {
+                x: logical
+                    .x
+                    .clamp(0, extent.width.saturating_sub(size.width) as i32),
+                y: logical
+                    .y
+                    .clamp(0, extent.height.saturating_sub(size.height) as i32),
+                ..size
+            };
+            pointer.before_move(pixels);
+            surface.placement = Some(Placement::new(self.role, moved, extent));
+            surface.pixels = Some(self.bounds);
+            surface.place();
+            if let Some(display) = &shell.kwin_display {
+                display.sync(&shell.qh, (surface.wl.id(), self.bounds));
+            }
+            return true;
+        }
         let placement = Placement::new(self.role, logical, extent);
-        if surface.placement == Some(placement) {
+        if !resized && surface.placement == Some(placement) {
             return surface.pixels.is_some() || configure.matches(logical);
         }
         // KWin moves the old buffer as soon as a mapped layer's geometry
@@ -288,7 +337,10 @@ impl Plane {
             old.wl.attach(None, 0, 0);
             old.wl.commit();
         }
-        let logical = logical_rect(self.bounds, self.screen.bounds, self.screen.size);
+        let logical = surface.placement.map_or_else(
+            || logical_rect(self.bounds, self.screen.bounds, self.screen.size),
+            |p| p.bounds,
+        );
         if let Some(viewport) = &surface.viewport {
             viewport.set_destination(logical.width as i32, logical.height as i32);
         } else if let Some(scale) = integer_scale
@@ -527,7 +579,9 @@ impl Surface {
 
     fn place(&self) {
         if let Some(p) = self.placement {
-            self.layer.set_size(p.bounds.width, p.bounds.height);
+            if self.pixels.is_none() {
+                self.layer.set_size(p.bounds.width, p.bounds.height);
+            }
             self.layer.set_anchor(p.anchor);
             let [top, right, bottom, left] = p.margins;
             self.layer.set_margin(top, right, bottom, left);
@@ -631,6 +685,7 @@ fn resize_waits_for_its_own_configure_before_upload() -> ResultOf<()> {
         shell: registry.bind(2, 3, &qh, ()),
         shm: registry.bind(3, 1, &qh, ()),
         viewporter: Some(registry.bind(4, 1, &qh, ())),
+        kwin_display: None,
         qh: qh.clone(),
     };
     let screen = Screen {
@@ -666,7 +721,8 @@ fn resize_waits_for_its_own_configure_before_upload() -> ResultOf<()> {
         height: 44,
     };
     let mut plane = Plane::new(&shell, &screen, Role::Pill, initial)?;
-    assert!(!plane.prepare(&shell, None));
+    let mut pointer = Pointer::default();
+    assert!(!plane.prepare(&shell, None, &mut pointer));
     configure(plane.surface.as_ref().unwrap(), 1, 1280, 720);
     let (_, usable) = plane.usable_size().unwrap();
     assert_eq!(usable, screen.bounds);
@@ -688,26 +744,58 @@ fn resize_waits_for_its_own_configure_before_upload() -> ResultOf<()> {
             },
             radius_px: 22,
         });
-        assert!(!plane.prepare(&shell, Some(usable)));
+        assert!(!plane.prepare(&shell, Some(usable), &mut pointer));
         if serial > 2 {
             let old = plane.previous.as_ref().unwrap();
+            assert_ne!(plane.surface.as_ref().unwrap().wl.id(), old.wl.id());
             assert!(old.input.is_none());
             configure(old, serial + 10, width, 44);
         }
-        assert!(!plane.prepare(&shell, Some(usable)));
+        assert!(!plane.prepare(&shell, Some(usable), &mut pointer));
         configure(plane.surface.as_ref().unwrap(), serial + 20, 1280, 720);
-        let ready = plane.prepare(&shell, Some(usable));
+        let ready = plane.prepare(&shell, Some(usable), &mut pointer);
         assert!(!ready);
         plane.show(&shell, ready)?;
         assert!(!plane.mapped());
         assert!(plane.usable_size().is_none());
         configure(plane.surface.as_ref().unwrap(), serial, width, 44);
-        assert!(plane.prepare(&shell, Some(usable)));
+        assert!(plane.prepare(&shell, Some(usable), &mut pointer));
         plane.show(&shell, true)?;
         assert!(plane.mapped());
         assert!(!plane.layout_pending());
         assert!(plane.previous.is_none());
-        assert!(plane.prepare(&shell, Some(usable)));
+        assert!(plane.prepare(&shell, Some(usable), &mut pointer));
+
+        if serial == 2 {
+            // Move the mapped Pill while its frame callback is outstanding.
+            // Keep the button down for the following speech expansion too.
+            let id = plane.surface.as_ref().unwrap().wl.id();
+            pointer.enter(id.clone(), (61., 22.));
+            pointer.button(true);
+            pointer.motion((303., 342.));
+            pointer.pending.clear();
+            let moved = Rect {
+                x: -496,
+                y: 338,
+                ..bounds
+            };
+            plane.update(&shell, &image, moved, moved, None)?;
+            assert!(plane.prepare(&shell, Some(usable), &mut pointer));
+            plane.show(&shell, true)?;
+            let surface = plane.surface.as_ref().unwrap();
+            assert_eq!(surface.wl.id(), id);
+            assert_eq!(surface.placement.unwrap().margins, [338, 301, 0, 0]);
+            assert_eq!(surface.pixels, Some(moved));
+            assert_eq!(pointer.held_surface(), Some(&id));
+            assert!(pointer.pending.is_empty());
+            assert!(plane.previous.is_none() && !plane.layout_pending());
+            pointer.motion((304., 343.));
+            let (id, pos, action) = pointer.pending.pop().unwrap();
+            assert!(matches!(
+                plane.input(&id, pos, action),
+                Some(super::UiInput::Motion(-434, 361))
+            ));
+        }
     }
     // Both 306px slots are still held, even after the frame callback.
     plane

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use url::Url;
 
 use crate::{
-    config::{AppConfig, ProviderConfig, QwenRegion, RoleRoute},
+    config::{AppConfig, ProviderConfig, PublicHttpHeaders, QwenRegion, RoleRoute},
     models::{BudgetGuard, ModelError, brain::Usage},
 };
 
@@ -346,6 +346,8 @@ impl Tariff {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRoute {
     pub provider_name: String,
+    pub http_headers: PublicHttpHeaders,
+    pub transcription_language: Option<String>,
     pub engine: EnginePresetId,
     pub protocol: WireProtocol,
     pub model: Option<String>,
@@ -360,6 +362,7 @@ pub struct ResolvedRoute {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SpeechPlan {
     Disabled,
     Passthrough,
@@ -367,6 +370,7 @@ pub enum SpeechPlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum BrainPlan {
     Disabled,
     Remote(ResolvedRoute),
@@ -384,6 +388,7 @@ pub enum DecisionPlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MotorPlan {
     Direct,
     Remote(ResolvedRoute),
@@ -733,6 +738,8 @@ impl Catalog {
         let vision_max_edge = provider.vision_max_edge;
         Ok(ResolvedRoute {
             provider_name: name.to_owned(),
+            http_headers: provider.http_headers.clone(),
+            transcription_language: provider.transcription_language.clone(),
             engine,
             protocol,
             model,
@@ -860,6 +867,11 @@ pub(crate) fn is_local_host(url: &Url) -> bool {
     }
 }
 
+pub(crate) fn ollama_cloud_key(endpoint: &str) -> Option<&'static str> {
+    let url = Url::parse(endpoint).ok()?;
+    (url.scheme() == "https" && url.host_str() == Some("ollama.com")).then_some("OLLAMA_API_KEY")
+}
+
 fn classify_disclosure(
     engine: EnginePresetId,
     endpoint: &Endpoint,
@@ -883,7 +895,9 @@ fn resolve_credential(
     protocol: WireProtocol,
     endpoint: &Endpoint,
 ) -> Result<CredentialRef, ModelError> {
-    let default_env = if let Some(var) = &provider.api_key_env {
+    let default_env = if protocol == WireProtocol::OllamaChat {
+        provider.ollama_credential_env().map(str::to_owned)
+    } else if let Some(var) = &provider.api_key_env {
         Some(var.clone())
     } else {
         default_env_var(engine, protocol, endpoint)?.map(str::to_owned)

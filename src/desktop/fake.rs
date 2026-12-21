@@ -147,7 +147,7 @@ impl FakeDesktop {
         self.inject(InputSource::Synthetic, kind);
     }
 
-    fn inject(&self, source: InputSource, kind: InputKind) {
+    pub fn inject(&self, source: InputSource, kind: InputKind) {
         let _ = self.events.send(InputEvent {
             server_time_ms: None,
             source,

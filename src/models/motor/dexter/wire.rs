@@ -1,10 +1,9 @@
 //! v106 maps. JPEG payloads must be MessagePack bin, never arrays of integers.
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 
-use crate::models::{ModelError, motor::telemetry::Cache};
+use crate::models::{ModelError, brain::transport, motor::telemetry::Cache};
 
 pub(super) const VERSION: u32 = 106;
 
@@ -132,7 +131,7 @@ pub(super) enum Reply {
     Keepalive,
 }
 
-pub(super) struct Socket(pub WebSocketStream<MaybeTlsStream<TcpStream>>);
+pub(super) struct Socket(pub transport::Socket);
 
 impl Socket {
     pub async fn send(&mut self, request: Request<'_>) -> Result<(), ModelError> {

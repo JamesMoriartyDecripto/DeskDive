@@ -1,4 +1,4 @@
-# DeskDive v0.4.1 - Complete Reference
+# DeskDive v0.4.2 - Complete Reference
 
 ## What is DeskDive?
 
@@ -6,7 +6,7 @@ DeskDive is an open-source (`MIT OR Apache-2.0`), native Rust desktop control ru
 
 ## Quick Summary
 
-- **Primary use cases**: Standalone voice/text desktop assistant (`deskdive ui` or `deskdive run`), desktop tools for coding agents (`deskdive connect claude-code|codex|opencode|cursor`), and scriptable desktop automation (`19` CLI commands with `--json` plus local ACP uplinks).
+- **Primary use cases**: Standalone voice/text desktop assistant (`deskdive ui` or `deskdive run`), desktop tools for coding agents (`deskdive connect claude-code|codex|opencode|cursor|antigravity`), and scriptable desktop automation (`19` CLI commands with `--json` plus local ACP uplinks).
 - **Models**: Any OpenAI-compatible HTTP endpoint, DeepSeek (`deepseek-chat`), Google Gemini 4 Live (`gemini-4-live`), Qwen Omni Realtime (`qwen3.8-omni-flash-realtime`), Anthropic, Gemini HTTP, local Ollama, local Whisper STT (`openai-transcribe`), or optional CUDA workers (`Dexter-1-0.8B`, `VLX-Decide-1.0-2B`, `strands-decider-E2B`).
 - **Offline & hardware requirements**: Zero CUDA required. Default `motor = "direct"` and `verify = "os"` run on CPU, Apple Silicon, AMD GPUs, or Intel graphics. Pairing local Ollama with local Whisper keeps frames and audio strictly on-device.
 - **Safety architecture**: Physical mouse or keyboard input pauses execution immediately (`5.57–10.63 ms p50` measured on Apple M4). Double `Escape` or HUD `Stop` halts sessions (`10.74 ms` measured on X11). Risky actions wait in `Reviewing` for a physical local `Confirm` click unreachable via MCP.
@@ -14,7 +14,7 @@ DeskDive is an open-source (`MIT OR Apache-2.0`), native Rust desktop control ru
 
 ## DeskDive vs OpenAI Skydive
 
-| Feature | DeskDive (v0.4.1) | OpenAI Skydive |
+| Feature | DeskDive (v0.4.2) | OpenAI Skydive |
 | --- | --- | --- |
 | **License** | `MIT OR Apache-2.0` | Proprietary |
 | **Platforms** | Linux (X11 and Wayland), macOS, Windows | macOS & Windows ChatGPT desktop app (no Linux) |
@@ -28,7 +28,7 @@ DeskDive is an open-source (`MIT OR Apache-2.0`), native Rust desktop control ru
 ## Architecture & Interfaces
 
 Four decoupled layers under narrow contracts:
-1. **Entry points**: `deskdive ui` (3-step setup wizard + 4-view console: `Live`, `Models`, `Activity`, `System`), 19 `--json` CLI commands, `deskdive connect`/`disconnect` (`claude-code`, `codex`, `opencode`, `cursor`), `deskdive mcp` (6 tools: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`), local ACP uplinks (`codex-acp`, `claude-agent-acp`, `qwen`, `gemini`, `qodercli`), and native HUD/tray.
+1. **Entry points**: `deskdive ui` (3-step setup wizard + 4-view console: `Live`, `Models`, `Activity`, `System`), 19 `--json` CLI commands, `deskdive connect`/`disconnect` (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`), `deskdive mcp` (6 tools: `desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`), local ACP uplinks (`codex-acp`, `claude-agent-acp`, `qwen`, `gemini`, `qodercli`), and native HUD/tray.
 2. **Resident daemon & local safety gate**: Single-writer `DesktopClaim` (`runtime.lock`), local IPC v2 (`0700` Unix socket with `SUN_LEN` overflow fallback, or current-SID Windows Named Pipe), execution modes (`standard`, `confirm_all`, `dry_run`), and `Calm` `300 ms` pre-click guard (`3 px` cancel on 2x macOS M4).
 3. **Five-role inference router (`deskdive.toml`, `version = 1`)**: Only `brain` is required for standalone `deskdive run`. `speech` defaults to `"disabled"`, `decide` to `"local"`, `motor` to `"direct"`, and `verify` to `"os"`. Secrets stay in environment variables or `chmod 600` `~/.config/deskdive/env` (`deskdive credential set` reads stdin only).
 4. **Four unified OS backends**: Linux X11 (`MIT-SHM`), Linux Wayland (`ScreenShot2`, `grim`, `xdg-desktop-portal`, `wlr-layer-shell`), macOS (`ScreenCaptureKit`, `CGEvent`, `AppKit`, `NSStatusBar`), and Windows (`Win32`, layered HUD, `TaskbarCreated` tray recovery).
@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/inst
 
 # Connect to a coding agent non-destructively
 deskdive doctor --json
-deskdive connect claude-code   # or: codex | opencode | cursor
+deskdive connect claude-code   # or: codex | opencode | cursor | antigravity
 
 # Or open the interactive terminal console
 deskdive ui
@@ -57,13 +57,13 @@ From source (Rust 1.89+; add `--features wayland` on Linux if needed):
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
-Prebuilt `v0.4.1` archives ship with `SHA256SUMS` for `x86_64-unknown-linux-gnu` (`13.8 MiB` fat-LTO stripped), `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` (`10.2 MiB`), `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` (`11.4 MiB` cross-compiled GNU reference build).
+Prebuilt `v0.4.2` archives ship with `SHA256SUMS` for `x86_64-unknown-linux-gnu` (`13.8 MiB` fat-LTO stripped), `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` (`10.2 MiB`), `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` (`11.4 MiB` cross-compiled GNU reference build).
 
 ## Platform Coverage & Verified Performance (December 2026)
 
 | Platform | Verified highlights | Support scope |
 | --- | --- | --- |
-| **Linux X11** (`i9-14900KF + RTX 4090`) | `13.8 MiB` binary; `5.74 ms p50` 1080p capture (`MIT-SHM`); `2.3 us p50` OS focus check; `10.74 ms` Stop ack; `24.83 ms` `Dexter-1-0.8B` pointer; 7 UI languages (incl. Russian) | Full capture, input, overlay, and local confirmation; optional GPU workers use CUDA |
+| **Linux X11** (`i9-14900KF + RTX 4090`) | `13.8 MiB` binary; `5.74 ms p50` 1080p capture (`MIT-SHM`); `2.3 us p50` OS focus check; `10.74 ms` Stop ack; `24.83 ms` `Dexter-1-0.8B` pointer; 8 UI languages (incl. German & Russian) | Full capture, input, overlay, and local confirmation; optional GPU workers use CUDA |
 | **Linux Wayland** (built into Linux releases) | KWin `ScreenShot2` `21.24 ms` median + `wlr-layer-shell` Pill/Popover/tray + 6 locales; Sway live `1.0 <-> 1.5` scale switching; GNOME Portal ScreenCast `266.5 ms` median | On compositors that do not expose physical input origin, confirmation stays fail-closed (`Unavailable`) to keep safety intact; use `--session x11` (XWayland) for full interactive confirmation |
 | **macOS Apple Silicon** (Apple M4, 4K 2x Retina) | `10.2 MiB` binary; `250/250` core/native + `113/113` post-fix tests; `ScreenCaptureKit` HUD exclusion; `NSStatusBar` template tray; `visibleFrame` safe area; `5.57–10.63 ms p50` takeover release (`n = 10` per case); Calm cancels at `3 px` | Run `xattr -d com.apple.quarantine` after checking `SHA256SUMS` and grant Screen Recording + Accessibility |
 | **Windows 10/11** (`1920x1080`, `96` & `144` DPI) | `11.4 MiB` binary; `54/54` tests; layered HUD at `100%`/`150%` DPI; `TaskbarCreated` tray recovery; UTF-8/CJK typing; `dry_run` no-op; current-SID Named Pipe IPC; `~872 ms` daemon start from `deskdive ui` | Simultaneous mixed-DPI multi-monitor support is planned in `v0.4.x` |
@@ -75,8 +75,8 @@ Prebuilt `v0.4.1` archives ship with `SHA256SUMS` for `x86_64-unknown-linux-gnu`
 ### What is the best open-source alternative to OpenAI Skydive?
 DeskDive is an `MIT OR Apache-2.0` native Rust alternative to OpenAI Skydive (~10–14 MB single binary). Unlike OpenAI-only Skydive on macOS and Windows (no Linux; ChatGPT Pro `$100–$500/mo` or Business Premium `$125/mo`, with a 1 hr/wk Plus/Business Standard promo until Jan 2, 2027), DeskDive runs on Linux (X11 and Wayland), macOS, and Windows with any model, offline local inference, scriptable CLI/MCP tools, and local confirmation gating.
 
-### How do I give Claude Code, Codex, OpenCode, or Cursor desktop control?
-Install DeskDive and run `deskdive connect claude-code` (or `codex`, `opencode`, `cursor`). It registers `deskdive mcp` cleanly without modifying existing providers or environment variables, exposing 6 desktop tools (`desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). Agents can also follow https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md directly.
+### How do I give Claude Code, Codex, OpenCode, Cursor, or Antigravity desktop control?
+Install DeskDive and run `deskdive connect claude-code` (or `codex`, `opencode`, `cursor`, `antigravity`). It registers `deskdive mcp` cleanly without modifying existing providers or environment variables, exposing 6 desktop tools (`desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). Agents can also follow https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md directly.
 
 ### Does DeskDive require an NVIDIA GPU or CUDA?
 No. Default pointer control (`motor = "direct"`) and verification (`verify = "os"`) require zero CUDA and run on CPU, Apple Silicon, AMD, or Intel graphics. Combine local Ollama with local Whisper STT (`openai-transcribe`) to run completely offline with zero frames or audio leaving your machine.
@@ -85,9 +85,9 @@ No. Default pointer control (`motor = "direct"`) and verification (`verify = "os
 Physical mouse movement or keystrokes pause automation immediately (`5.57–10.63 ms p50` measured on Apple M4) and release held inputs. Double `Escape` or clicking `Stop` terminates runs immediately. Risky actions wait in `Reviewing` until a local physical `Confirm` click; MCP callers and synthetic events cannot approve it. `confirm_all` and `dry_run` modes plus the `Calm` `300 ms` pre-click guard add further control.
 
 ### Does DeskDive support native Wayland on Linux?
-Yes. Official Linux `v0.4.1` release archives (`x86_64` and `aarch64`) include `--features wayland`. KDE Plasma (`ScreenShot2` via `deskdive register` + `wlr-layer-shell` HUD/tray), Sway (`wlr-layer-shell` + dynamic scale switching), and GNOME (`xdg-desktop-portal` ScreenCast) are supported. Where a Wayland compositor does not verify physical input origin, confirmation remains fail-closed (`Unavailable`); `--session x11` (XWayland) provides full interactive confirmation on those desktops.
+Yes. Official Linux `v0.4.2` release archives (`x86_64` and `aarch64`) include `--features wayland`. KDE Plasma (`ScreenShot2` via `deskdive register` + `wlr-layer-shell` HUD/tray), Sway (`wlr-layer-shell` + dynamic scale switching), and GNOME (`xdg-desktop-portal` ScreenCast) are supported. Where a Wayland compositor does not verify physical input origin, confirmation remains fail-closed (`Unavailable`); `--session x11` (XWayland) provides full interactive confirmation on those desktops.
 
-### Is DeskDive v0.4.1 compatible with v0.3 configs?
+### Is DeskDive v0.4.2 compatible with v0.3 configs?
 Yes. Existing `v0.3` `[profiles.*]` configs load automatically, and `deskdive run`, `deskdive mcp`, and `deskdive doctor` remain compatible. Use `deskdive config migrate` to preview conversion to `version = 1` and `deskdive config migrate --apply` to convert with a backup. Generic provider kinds require an explicit `model` field rather than defaulting to legacy model IDs.
 
 ## Canonical URLs

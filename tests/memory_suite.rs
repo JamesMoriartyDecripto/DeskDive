@@ -1,6 +1,11 @@
 use deskdive::config::{MemoryProfileId, MemoryStore};
 use std::{fs, io};
 
+#[path = "models_motor_fixtures.rs"]
+pub mod fixture;
+#[path = "control_support.rs"]
+pub mod support;
+
 #[test]
 fn editor_commits_a_private_copy_and_removes_it_after_saving() {
     let root = tempfile::tempdir().unwrap();
@@ -338,4 +343,184 @@ fn cache_hints_are_opt_in_and_keep_provider_settings_separate() {
             CacheHint::GeminiPrefix,
         ]
     );
+}
+
+#[tokio::test]
+async fn still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay() {
+    use deskdive::{
+        config::AppConfig,
+        control::{CommandOrigin, CommandOutcome, ControlHandle, ControlRuntime, ExecutionMode},
+        models::{brain, routing::build_models},
+        recording::{FakeRecordingBackend, RecordingController},
+        telemetry::JsonlLedger,
+    };
+    use serde_json::{Value, json};
+    use std::{sync::Arc, time::Duration};
+
+    // Exercise real memory loading without changing the test runner's home.
+    const CHILD: &str = "DESKDIVE_STILL_TEST_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "still_receipts_are_metadata_only_and_never_fold_into_memory_or_replay",
+                "-q",
+            ])
+            .env(CHILD, home.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let root = std::path::PathBuf::from(home);
+    assert_eq!(std::env::home_dir().unwrap(), root);
+    let mut cfg = AppConfig::default();
+    cfg.memory.enabled = true;
+    let store = MemoryStore::new(root.join(".config/deskdive"), &cfg.memory.profile).unwrap();
+    let reference = store
+        .replace(store.load().unwrap().revision, "local reference")
+        .unwrap();
+    let dir = root.canonicalize().unwrap().join("private-stills");
+    fs::create_dir(&dir).unwrap();
+    cfg.screenshots.dir = Some(dir.clone());
+    let movies = root.join("private-recordings");
+    cfg.recording.output_dir = Some(movies.display().to_string());
+    let recorder = RecordingController::with_backend(
+        cfg.recording.clone(),
+        None,
+        None,
+        Arc::new(FakeRecordingBackend::default().with_audio(true)),
+    );
+    let ledger = Arc::new(JsonlLedger::new(root.join("ledger")).unwrap());
+    let runtime = ControlRuntime {
+        telemetry: Some((ledger.clone(), "local".into(), "fixture".into())),
+        ..Default::default()
+    };
+
+    let call = |id| {
+        let tool = json!({
+            "id":id, "type":"function", "function":{"name":"save_screenshot","arguments":"{}"}
+        });
+        json!({"choices":[{"message":{"tool_calls":[tool]},"finish_reason":"tool_calls"}]})
+    };
+    let done = || json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]});
+    let (endpoint, server) = fixture::http(vec![
+        call("first"),
+        call("again"),
+        done(),
+        call("next"),
+        done(),
+        done(),
+    ])
+    .await;
+    let mut models = build_models(&Default::default()).unwrap();
+    let profile = fixture::profile("openai-compat", Some(endpoint));
+    models.brain = brain::build(&profile, None).unwrap();
+    let io = Arc::new(support::Harness::default());
+    let h = ControlHandle::start_with_runtime((&cfg).into(), io.clone(), io, None, models, runtime)
+        .await
+        .unwrap();
+
+    assert!(recorder.start().await.unwrap().is_active());
+    for (prompt, files) in [("first view", 1), ("next view", 2)] {
+        h.command_with_origin(CommandOrigin::LocalText, prompt.into())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), files);
+        assert!(recorder.status().is_active());
+    }
+    let movie = recorder.stop().await.unwrap();
+    assert!(movie.has_audio);
+    assert!(std::path::Path::new(&movie.last_file.unwrap()).starts_with(&movies));
+
+    // A mode change forces the next prompt to use folded Session Memory.
+    h.set_execution_mode(ExecutionMode::Guide).await.unwrap();
+    assert_eq!(
+        h.command_with_origin(CommandOrigin::LocalText, "continue".into())
+            .await
+            .unwrap(),
+        CommandOutcome::Completed
+    );
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let [initial, saved, refused, _, next, folded] = requests.as_slice() else {
+        panic!("expected three prompts and three receipts");
+    };
+    assert!(initial.body.to_string().contains("local reference"));
+    for (reply, id, payload) in [
+        (
+            saved,
+            "first",
+            json!({"status":"still_exported","observation_id":2}),
+        ),
+        (
+            refused,
+            "again",
+            json!({"status":"failed","reason":"Still export unavailable"}),
+        ),
+        (
+            next,
+            "next",
+            json!({"status":"still_exported","observation_id":4}),
+        ),
+    ] {
+        let last = reply.body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["tool_call_id"], id);
+        assert_eq!(
+            serde_json::from_str::<Value>(last["content"].as_str().unwrap()).unwrap(),
+            payload
+        );
+        assert!(!reply.body.to_string().contains("data:image"));
+    }
+    let prefix = folded.body["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(
+        prefix.lines().next().unwrap(),
+        r#"Session history: "user: first view — assistant: done\nuser: next view — assistant: done""#
+    );
+    assert!(prefix.contains("local reference"));
+    assert_eq!(store.load().unwrap(), reference);
+
+    // The owner publishes completed-turn telemetry on a blocking worker.
+    let records = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let records = ledger.history_records(usize::MAX).unwrap();
+            if records.len() >= 3 {
+                break records;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|r| r.steps.steps().is_empty()));
+    assert!(
+        ledger
+            .find_history_steps(records[0].session_id)
+            .unwrap()
+            .is_none()
+    );
+    let check_private = |text: &str| {
+        for forbidden in [
+            "private-stills",
+            "private-recordings",
+            ".png",
+            ".mp4",
+            "iVBORw0KGgo",
+            "has_audio",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+    };
+    for request in requests {
+        check_private(&request.body.to_string());
+    }
+    for file in fs::read_dir(ledger.base_dir()).unwrap() {
+        check_private(&fs::read_to_string(file.unwrap().path()).unwrap());
+    }
 }

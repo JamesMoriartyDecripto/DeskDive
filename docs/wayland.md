@@ -21,14 +21,19 @@ deskdive run --forget-session                   # clear a remembered choice
 deskdive mcp --print-config --session wayland   # keep --session in the printed MCP command
 ```
 
-## Compositor matrix (`v0.4.0`)
+## Compositor matrix (`v0.4.2`)
 
 | Compositor | Screen capture | Overlay & tray | Honest boundary |
 | --- | --- | --- | --- |
-| **KDE Plasma (KWin)** | `org.kde.KWin.ScreenShot2` (`21.24 ms` median on virtual KWin; `spectacle` fallback) | `wlr-layer-shell` Pill/Popover, 6 locales, `StatusNotifierWatcher` tray | Trusted `Confirm` / ACP approval cards refuse (`Unavailable`) without hardware input provenance |
-| **Sway (wlroots)** | `grim` | `wlr-layer-shell` HUD, verified live `1.0 <-> 1.5` scale switching | Same hardware-origin boundary on trusted confirmation |
-| **GNOME Shell** | `xdg-desktop-portal` ScreenCast (`266.5 ms` median nested) | No `wlr-layer-shell` on GNOME | Overlay unavailable; `doctor` and `self-check` report it explicitly |
-| **Hyprland (wlroots)** | `grim` | `wlr-layer-shell` | Nested container test lacked a usable output; real-GPU reports and PRs welcome |
+| **KDE Plasma (KWin)** | `org.kde.KWin.ScreenShot2` (`21.24 ms` median on virtual KWin; `spectacle` fallback; fractional mixed-DPI origin snapping preserves adjoining edges such as `4608`) | `wlr-layer-shell` Pill/Popover, 8 locales, `StatusNotifierWatcher` tray | Capture-only; native input actuation and trusted `Confirm` / ACP approval cards remain unavailable |
+| **Sway (wlroots)** | `grim` | `wlr-layer-shell` HUD, verified live `1.0 <-> 1.5` scale switching | Same capture-only boundary on native Wayland |
+| **GNOME Shell** | `xdg-desktop-portal` ScreenCast (`266.5 ms` median nested; opened lazily only when capture is requested) | No `wlr-layer-shell` on GNOME | Overlay unavailable; `doctor` reports portal `AvailableDeviceTypes` passively without opening a chooser |
+| **Hyprland (wlroots)** | `grim` with `hyprctl` output geometry and focused-window metadata (observation only) | `wlr-layer-shell` | Nested container test lacked a usable output; real-GPU reports and PRs welcome |
+
+## Opt-in ScreenCast restore token and evdev monitoring
+
+- `[control] wayland_restore_token = true` (default `false`) stores only the ScreenCast selection token in private user storage so repeated captures can skip re-selecting the screen. Turning it off performs zero token file I/O. Restoring a selection grants zero input or approval authority.
+- `[control] wayland_monitor = true` (default `false`) enables opt-in read-only evdev monitoring for physical interruption detection and deduplication. Without verified hardware input monitoring on a live native compositor, Wayland stays strictly capture-only.
 
 ## KDE Plasma registration
 
@@ -36,6 +41,6 @@ Run `deskdive register` once (or `deskdive register --overwrite` to update an ex
 
 ## Safety boundary on native Wayland
 
-Because current Wayland pointer backends do not expose physical input origin, `Confirm` and ACP permission cards return `Unavailable` on native Wayland (fail-closed). On Wayland desktops that provide XWayland, `--session x11` remains available for full interactive confirmation.
+Native Wayland currently remains capture-only: pointer/keyboard actuation is not enabled and `Confirm` / ACP approval cards return `Unavailable` (fail-closed). On Wayland desktops that provide XWayland, `--session x11` remains available for full interactive confirmation. Always pass `--session wayland` explicitly when testing native Wayland behavior, because automatic detection can select X11 when both are reachable.
 
 Wayland compositors vary across distributions and GPU drivers. Issues and PRs with `deskdive doctor --json` output are welcome in the issue tracker or the Wayland thread in GitHub Discussions.

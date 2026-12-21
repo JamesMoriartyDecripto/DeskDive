@@ -15,12 +15,30 @@ pub struct InstanceMetadata {
     pub protocol_version: u32,
 }
 
+// Wire tags are exact. OS language detection would also accept a new region
+// such as pt-PT as pt-BR. Only a reply may substitute English.
+fn wire_locale(tag: &str, supported: &[Locale]) -> Option<Locale> {
+    supported.iter().copied().find(|locale| locale.tag() == tag)
+}
+
 fn deserialize_locale_compat<'de, D>(deserializer: D) -> Result<Locale, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let tag = String::deserialize(deserializer)?;
-    Ok(Locale::from_tag(&tag).unwrap_or(Locale::En))
+    Ok(wire_locale(&tag, &Locale::ALL).unwrap_or(Locale::En))
+}
+
+fn deserialize_locale_patch<'de, D>(deserializer: D) -> Result<Option<Locale>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(tag) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    wire_locale(&tag, &Locale::ALL)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("unsupported IPC locale"))
 }
 
 /// One coherent snapshot for the resident session's watch channel.
@@ -39,6 +57,13 @@ pub struct RuntimeSettings {
     pub muted: bool,
 }
 
+impl RuntimeSettings {
+    pub(super) fn legacy_locale(&self) -> Locale {
+        use Locale::*;
+        wire_locale(self.locale.tag(), &[En, ZhCn, Ja, Ko, Es, PtBr]).unwrap_or(En)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettingsPatch {
@@ -46,6 +71,7 @@ pub struct RuntimeSettingsPatch {
     pub pacing: Option<ActionPacing>,
     pub motion_trail: Option<bool>,
     pub skin: Option<SkinId>,
+    #[serde(deserialize_with = "deserialize_locale_patch")]
     pub locale: Option<Locale>,
     pub hud_anchor: Option<HudAnchor>,
     pub hud_style: Option<HudStyle>,
@@ -96,6 +122,8 @@ pub struct UplinkProgressPage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub session: ControlStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_export: Option<crate::control::StillExportNotice>,
     pub grant_owner: Option<GrantOwner>,
     #[serde(default)]
     pub settings: RuntimeSettings,

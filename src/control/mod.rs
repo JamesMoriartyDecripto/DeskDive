@@ -34,6 +34,7 @@ use crate::desktop::{
     CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, Observation, Receipt,
     Rect,
 };
+use crate::host::{PostAction, SubmitOptions};
 use crate::models::{ModelBundle, ModelError, Target, Verdict};
 use crate::overlay::{ConfirmPreview, HudTarget, Overlay, OverlayError, OverlayShape};
 
@@ -63,6 +64,14 @@ pub enum ActionPacing {
     #[default]
     Standard,
     Fast,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownTextFocus {
+    #[default]
+    Block,
+    Confirm,
 }
 
 /// Stamped at ingress, never deserialized from a tool call or IPC payload.
@@ -146,9 +155,37 @@ pub enum Kind {
 pub type Fragment = String;
 pub type Reason = String;
 
+pub(crate) const STILL_EXPORT_UNAVAILABLE: &str = "Still export unavailable";
+
+/// Local operator feedback only. A notice never contains the exported artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StillExportNotice {
+    Reviewing,
+    Saving,
+    Saved,
+    Failed,
+    Unavailable,
+}
+
+impl StillExportNotice {
+    pub fn message_key(self) -> crate::i18n::MsgKey {
+        use crate::i18n::MsgKey::*;
+        match self {
+            Self::Reviewing => ReviewStillExport,
+            Self::Saving => StillExportSaving,
+            Self::Saved => StillExportSaved,
+            Self::Failed => StillExportFailed,
+            Self::Unavailable => StillExportUnavailable,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Update {
+    #[serde(skip)]
+    StillExport,
     Begin(Kind),
     Delta(Fragment),
     Ready(Action),
@@ -225,6 +262,7 @@ pub struct ResolvedAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedStep {
+    StillExport,
     Move(ResolvedTarget),
     Click {
         target: ResolvedTarget,
@@ -261,6 +299,9 @@ impl ResolvedAction {
     }
 
     pub fn planned(&self) -> ResultMsg {
+        if matches!(self.step, ResolvedStep::StillExport) {
+            return ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into());
+        }
         ResultMsg::Planned {
             observation_id: self.observation_id,
             preview: self.preview(),
@@ -281,6 +322,9 @@ pub enum Gate {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultMsg {
+    StillExported {
+        observation_id: u64,
+    },
     Block(BlockOutcome),
     Planned {
         observation_id: u64,
@@ -309,6 +353,9 @@ impl ResultMsg {
     pub fn wire_payload(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
+            Self::StillExported { observation_id } => {
+                json!({"status":"still_exported","observation_id":observation_id})
+            }
             Self::Block(outcome) => json!({"status":"block", "outcome":outcome}),
             Self::Planned { observation_id, .. } => json!({
                 "status":"planned", "observation_id":observation_id
@@ -373,6 +420,54 @@ pub enum SessionEvent {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCause {
+    Operator,
+    PhysicalTakeover,
+    ExternalInput,
+    MonitorLost,
+    NoProgress,
+    Review(ReviewRejection),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewRejection {
+    FocusChanged,
+    DisplayChanged,
+    TargetChanged,
+    EvidenceUnavailable,
+    Expired,
+    Withdrawn,
+    AuthorityLost,
+    EntryBlocked,
+}
+
+impl PauseCause {
+    pub fn message_key(self) -> crate::i18n::MsgKey {
+        use crate::i18n::MsgKey::*;
+        use ReviewRejection::*;
+        match self {
+            Self::Operator => StatusPaused,
+            Self::PhysicalTakeover => PausePhysicalInput,
+            Self::ExternalInput => PauseExternalInput,
+            Self::MonitorLost => PauseMonitorLost,
+            Self::NoProgress => PauseNoProgress,
+            Self::Review(reason) => match reason {
+                FocusChanged => ReviewFocusChanged,
+                DisplayChanged => ReviewDisplayChanged,
+                TargetChanged => ReviewTargetChanged,
+                EvidenceUnavailable => ReviewEvidenceUnavailable,
+                Expired => ReviewExpired,
+                Withdrawn => ReviewWithdrawn,
+                AuthorityLost => ReviewAuthorityLost,
+                EntryBlocked => ReviewEntryBlocked,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStatus {
     pub state: SessionState,
@@ -386,10 +481,16 @@ pub struct ControlStatus {
     pub execution_epoch: ExecutionEpoch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_owner: Option<GrantOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_cause: Option<PauseCause>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ControlConfig {
+    pub screenshots: crate::config::ScreenshotSettings,
+    pub interrupt_on_external_input: bool,
+    pub unknown_text_focus: UnknownTextFocus,
+    pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
     pub execution_mode: ExecutionMode,
     pub pacing: ActionPacing,
@@ -420,6 +521,7 @@ impl Default for ControlConfig {
 impl From<&crate::config::AppConfig> for ControlConfig {
     fn from(app: &crate::config::AppConfig) -> Self {
         Self {
+            screenshots: app.screenshots.clone(),
             memory: app.memory.clone(),
             motion_trail: app.ui.motion_trail,
             ..Self::from(&app.control)
@@ -430,7 +532,11 @@ impl From<&crate::config::AppConfig> for ControlConfig {
 impl From<&crate::config::ControlSettings> for ControlConfig {
     fn from(settings: &crate::config::ControlSettings) -> Self {
         Self {
+            screenshots: Default::default(),
             memory: Default::default(),
+            interrupt_on_external_input: settings.interrupt_on_external_input,
+            unknown_text_focus: settings.unknown_text_focus,
+            conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,
             pacing: settings.pacing,
             action_block_enabled: settings.action_block_enabled,
@@ -453,8 +559,16 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointingCue {
+    pub observation_id: u64,
+    pub point: Option<NormPoint>,
+}
+
 #[derive(Debug, Error)]
 pub enum ControlError {
+    #[error("Review rejected ({0:?})")]
+    ReviewRejected(ReviewRejection),
     #[error("Control session is unavailable")]
     Unavailable,
     #[error("Action blocked by session state")]
@@ -488,6 +602,7 @@ pub(crate) fn blocked(state: SessionState) -> bool {
     )
 }
 
+type Submission = (ResultMsg, Option<Observation>);
 type Reply<T> = oneshot::Sender<Result<T, ControlError>>;
 
 enum CommandReply {
@@ -511,18 +626,18 @@ impl CommandReply {
 // Session controls stay available while a serialized desktop operation is pending.
 enum Control {
     Status(Reply<ControlStatus>),
-    ClientStatus(Reply<ControlStatus>),
+    ClientStatus(Reply<(ControlStatus, Option<StillExportNotice>)>),
     Subscribe(Reply<broadcast::Receiver<SessionEvent>>),
     Command(CommandOrigin, String, CommandReply),
     ResetSession(SessionResetReason, Reply<SessionResetOutcome>),
-    Pause(Reply<()>),
+    Pause(PauseCause, Reply<()>),
     SetExecutionMode(ExecutionMode, Reply<()>),
     SetPacing(ActionPacing, Reply<()>),
     SetMotionTrail(bool, Reply<()>),
     SetMuted(bool, Reply<()>),
     ReloadMemory(Reply<()>),
     Stop(Reply<()>),
-    Interrupt(Envelope, Update, Reply<ResultMsg>),
+    Interrupt(Envelope, Update, Reply<Submission>),
     Cancel(u64, Reply<()>),
     BeginEdit(Reply<()>),
     Resume(Reply<()>),
@@ -542,7 +657,8 @@ enum Request {
         Option<GrantOwner>,
         Envelope,
         Update,
-        Reply<ResultMsg>,
+        SubmitOptions,
+        Reply<Submission>,
     ),
 }
 
@@ -562,6 +678,8 @@ pub struct ControlRuntime {
 /// Clones address the same owner. Only start_control creates a session.
 #[derive(Clone, Debug)]
 pub struct ControlHandle {
+    pub(crate) interrupt_on_external_input: bool,
+    brain_disabled: bool,
     controls: mpsc::Sender<Control>,
     requests: mpsc::Sender<Request>,
     outcomes: broadcast::Sender<ReviewOutcome>,
@@ -606,6 +724,8 @@ impl ControlHandle {
         // between handle delivery and the first poll of the owner task.
         let inputs = desktop.events();
         let hud = overlay.events();
+        let interrupt_on_external_input = config.interrupt_on_external_input;
+        let brain_disabled = crate::models::brain::is_disabled(&models.brain);
         let mut owner = owner::Owner::new(config, desktop, overlay, audio, models, runtime);
         let outcomes = owner.outcomes.clone();
         owner.listen();
@@ -613,6 +733,8 @@ impl ControlHandle {
         owner.refresh_local_panel();
         tokio::spawn(owner.run(control_rx, request_rx, inputs, hud));
         Ok(Self {
+            interrupt_on_external_input,
+            brain_disabled,
             controls,
             requests,
             outcomes,
@@ -642,7 +764,9 @@ impl ControlHandle {
     }
 
     /// The implicit MCP envelope must name the client's view during dialogue.
-    pub(crate) async fn client_status(&self) -> Result<ControlStatus, ControlError> {
+    pub(crate) async fn client_status(
+        &self,
+    ) -> Result<(ControlStatus, Option<StillExportNotice>), ControlError> {
         ask(&self.controls, Control::ClientStatus).await
     }
 
@@ -700,7 +824,9 @@ impl ControlHandle {
         envelope: Envelope,
         update: Update,
     ) -> Result<ResultMsg, ControlError> {
-        self.submit_internal(None, envelope, update).await
+        self.submit_with_options(None, envelope, update, SubmitOptions::default())
+            .await
+            .map(|(msg, _)| msg)
     }
 
     /// Acquires `owner` inside [`Authority`] for the duration of the submission (including
@@ -711,15 +837,21 @@ impl ControlHandle {
         envelope: Envelope,
         update: Update,
     ) -> Result<ResultMsg, ControlError> {
-        self.submit_internal(Some(owner), envelope, update).await
+        self.submit_with_options(Some(owner), envelope, update, SubmitOptions::default())
+            .await
+            .map(|(msg, _)| msg)
     }
 
-    async fn submit_internal(
+    pub(crate) async fn submit_with_options(
         &self,
         owner: Option<GrantOwner>,
         envelope: Envelope,
         update: Update,
-    ) -> Result<ResultMsg, ControlError> {
+        options: SubmitOptions,
+    ) -> Result<Submission, ControlError> {
+        options
+            .validate(owner, &update)
+            .map_err(|e| ControlError::InvalidRequest(e.to_string()))?;
         if matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_)) {
             return ask(&self.controls, |tx| {
                 Control::Interrupt(envelope, update, tx)
@@ -728,7 +860,7 @@ impl ControlHandle {
         }
         let queued_at = Instant::now();
         ask(&self.requests, |tx| {
-            Request::Submit(queued_at, owner, envelope, update, tx)
+            Request::Submit(queued_at, owner, envelope, update, options, tx)
         })
         .await
     }
@@ -788,7 +920,11 @@ impl ControlHandle {
     }
 
     pub async fn pause(&self) -> Result<(), ControlError> {
-        ask(&self.controls, Control::Pause).await
+        self.pause_for(PauseCause::Operator).await
+    }
+
+    pub(crate) async fn pause_for(&self, cause: PauseCause) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| Control::Pause(cause, tx)).await
     }
 
     pub async fn set_execution_mode(&self, mode: ExecutionMode) -> Result<(), ControlError> {

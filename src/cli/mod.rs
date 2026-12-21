@@ -144,6 +144,9 @@ pub enum Command {
         /// Disable microphone input and audio playback.
         #[arg(long)]
         text_only: bool,
+        /// Trace redacted model events to stderr in a standalone session.
+        #[arg(long, conflicts_with = "json")]
+        dev: bool,
         /// Hide the HUD. With no display, only conversation is available.
         #[arg(long)]
         headless: bool,
@@ -200,6 +203,7 @@ impl Cli {
     pub fn hud_options(&self, config: &AppConfig) -> overlay::HudOptions {
         let ui = &config.ui;
         overlay::HudOptions {
+            share_annotations: ui.share_annotations,
             top_offset: self.hud_top_offset,
             scale: self.hud_scale.or(ui.hud_scale),
             anchor: self.hud_anchor.unwrap_or(ui.hud_anchor),
@@ -572,7 +576,7 @@ pub async fn dispatch_session(
     action: SessionCommand,
 ) -> io::Result<IpcResponse> {
     ipc.request(match action {
-        SessionCommand::Status => IpcRequest::Status,
+        SessionCommand::Status => IpcRequest::StatusCurrent,
         SessionCommand::Pause => IpcRequest::Pause,
         SessionCommand::Resume => IpcRequest::Resume,
         SessionCommand::Stop => IpcRequest::Stop,

@@ -1,5 +1,7 @@
 //! Both native windows and the in-memory preview use premultiplied RGBA.
 
+#[cfg(any(target_os = "macos", test))]
+use cosmic_text::Cursor;
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, FontSystem, Metrics, Shaping,
     SwashCache, Weight, Wrap,
@@ -124,6 +126,20 @@ pub(super) struct Renderer {
     recording_type: Option<RecordingType>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct EditorRanges {
+    pub marked: std::ops::Range<usize>,
+    pub selected: std::ops::Range<usize>,
+}
+
+// editor_draft, pill and draw_update run consecutively on the same HUD worker.
+// Pass only the ranges and the resulting pixel bounds, never the draft itself.
+#[cfg(any(target_os = "macos", test))]
+thread_local! {
+    pub(super) static EDITOR_RANGES: std::cell::Cell<Option<EditorRanges>> = const { std::cell::Cell::new(None) };
+    pub(super) static CANDIDATE: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Clone, Copy)]
 struct RecordingType {
     scale: f32,
@@ -216,7 +232,7 @@ fn inset(b: Rect, dx: u32, dy: u32) -> Rect {
     }
 }
 
-fn raster(bounds: Rect) -> Result<Pixmap, OverlayError> {
+pub(super) fn raster(bounds: Rect) -> Result<Pixmap, OverlayError> {
     Pixmap::new(bounds.width, bounds.height)
         .ok_or_else(|| OverlayError::Backend(format!("pixmap {bounds:?}")))
 }
@@ -277,6 +293,11 @@ pub(super) fn draw_text(
     width
 }
 
+// Keep shaping, clipping and wheel steps on the same pixel grid at fractional DPI.
+pub(super) fn line_height(scale: f32) -> u32 {
+    ((20. * scale).round() as u32).max(1)
+}
+
 fn wrap_text(
     fonts: &mut FontSystem,
     text: &str,
@@ -284,7 +305,7 @@ fn wrap_text(
     scale: f32,
     weight: Weight,
 ) -> Buffer {
-    let mut buffer = Buffer::new_empty(Metrics::new(14. * scale, 20. * scale));
+    let mut buffer = Buffer::new_empty(Metrics::new(14. * scale, line_height(scale) as f32));
     buffer.set_size(width.map(|value| value as f32), None);
     buffer.set_wrap(Wrap::WordOrGlyph);
     buffer.set_text(
@@ -323,7 +344,10 @@ pub(super) fn draw_buffer(
 ) {
     let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
     let dst = pixels.data_mut();
+    // cosmic-text's draw callback reports unscrolled glyph coordinates.
+    let left = buffer.scroll().horizontal.round() as i32;
     buffer.draw(fonts, cache, color, |x, y, w, h, c| {
+        let x = x - left;
         for py in y..y + h as i32 {
             for px in x..x + w as i32 {
                 let (dx, dy) = (b.x + px, b.y + py);
@@ -374,6 +398,114 @@ impl Renderer {
             style,
             keep_end,
         )
+    }
+
+    fn editor(
+        &mut self,
+        pixels: &mut Pixmap,
+        field: Rect,
+        text: &str,
+        placeholder: &str,
+        scale: f32,
+    ) {
+        let style = (14. * scale, Weight::NORMAL, Align::Left);
+        if text.is_empty() {
+            self.text(pixels, field, placeholder, MUTED, style, false);
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(ranges) = EDITOR_RANGES.take() {
+            CANDIDATE.set(Some(self.composition(pixels, field, text, ranges, scale)));
+            return;
+        }
+        let width = self.text(pixels, field, text, INK, style, true);
+        let caret = field.x + width.min(field.width as i32);
+        let y = field.y as f32 + field.height as f32 / 2.;
+        if let Some(cursor) =
+            tiny_skia::Rect::from_xywh(caret as f32, y - 9. * scale, 1.5 * scale, 18. * scale)
+        {
+            pixels.fill_rect(cursor, &paint(INK), Transform::identity(), None);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn composition(
+        &mut self,
+        pixels: &mut Pixmap,
+        field: Rect,
+        text: &str,
+        ranges: EditorRanges,
+        scale: f32,
+    ) -> Rect {
+        let mut buffer = Buffer::new_empty(Metrics::new(14. * scale, field.height as f32));
+        buffer.set_wrap(Wrap::None);
+        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, Some(Align::Left));
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        let run = buffer.layout_runs().next();
+        let position = |index| {
+            run.as_ref()
+                .and_then(|r| r.cursor_position(&Cursor::new(0, index)))
+                .unwrap_or_default()
+                .round() as i32
+        };
+        let start = position(ranges.selected.start);
+        let end = position(ranges.selected.end);
+        let thickness = (1.5 * scale).round().max(1.) as u32;
+        let width = field.width.saturating_sub(thickness) as i32;
+        // Keep the entire mark visible when it fits, then prefer the selection
+        // and finally the insertion edge when either is wider than the field.
+        let right = if ranges.marked.is_empty() {
+            start.max(end)
+        } else {
+            position(ranges.marked.start).max(position(ranges.marked.end))
+        };
+        let scroll = (right - width).min(start.min(end)).max(end - width).max(0);
+        let local = |x: i32| field.x + (x - scroll).clamp(0, width);
+        let height = ((18. * scale).round() as u32).min(field.height);
+        let y = field.y + ((field.height - height) / 2) as i32;
+        let selection = Rect {
+            x: local(start.min(end)),
+            y,
+            width: local(start).abs_diff(local(end)),
+            height,
+        };
+        let mut bar = |x: i32, y: i32, w: u32, h: u32, color| {
+            if let Some(b) = tiny_skia::Rect::from_xywh(x as f32, y as f32, w as f32, h as f32) {
+                pixels.fill_rect(b, &paint(color), Transform::identity(), None);
+            }
+        };
+        if let Some(run) = run {
+            for (range, top, h, color) in [
+                (ranges.selected, y, height, alpha(GLASS_GLOW, 0.32)),
+                (
+                    ranges.marked,
+                    y + height as i32,
+                    scale.ceil() as u32,
+                    GLASS_GLOW,
+                ),
+            ] {
+                if !range.is_empty() {
+                    for (x, w) in
+                        run.highlight(Cursor::new(0, range.start), Cursor::new(0, range.end))
+                    {
+                        let left = local(x.round() as i32);
+                        let right = local((x + w).round() as i32);
+                        bar(left, top, left.abs_diff(right), h, color);
+                    }
+                }
+            }
+        }
+        bar(local(end), y, thickness.min(field.width), height, INK);
+        let mut offset = buffer.scroll();
+        offset.horizontal = scroll as f32;
+        buffer.set_scroll(offset);
+        draw_buffer(
+            (&mut self.fonts, &mut self.cache),
+            pixels,
+            field,
+            INK,
+            &mut buffer,
+        );
+        selection
     }
 
     #[cfg(test)]
@@ -818,27 +950,37 @@ impl Renderer {
             }
             let bottom =
                 (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow);
-            let pinned = card.summary.y as u32 + px(20.) <= bottom;
+            let line_h = line_height(s);
+            let pinned = card.summary.y as u32 + line_h <= bottom;
+            // A display change can carry over a scroll offset from another DPI.
+            let scroll_y = if pinned {
+                card.scroll / line_h * line_h
+            } else {
+                card.scroll
+            };
+            let vp = card.detail_viewport(s);
             let mut write = |b: Rect, text: &str, color, weight, size| {
-                let mut buffer = wrap_text(&mut self.fonts, text, Some(b.width), size, weight);
-                let mut viewport = b;
+                let mut y = b.y;
                 if !pinned || b == card.summary {
-                    viewport.y -= card.scroll as i32;
+                    y -= scroll_y as i32;
                 }
-                let top = if pinned && b == card.summary {
-                    card.summary.y
+                let viewport = if b == card.summary {
+                    vp
                 } else {
-                    px(14.) as i32
+                    let top = y.max(px(14.) as i32);
+                    let end = (y + b.height as i32).min(bottom as i32);
+                    Rect {
+                        y: top,
+                        height: (end - top).max(0) as u32,
+                        ..b
+                    }
                 };
-                let start = viewport.y.max(top);
-                let end = (viewport.y + viewport.height as i32).min(bottom as i32);
-                if end <= start {
+                if viewport.height == 0 {
                     return;
                 }
+                let mut buffer = wrap_text(&mut self.fonts, text, Some(b.width), size, weight);
                 let mut scroll = buffer.scroll();
-                scroll.vertical = (start - viewport.y) as f32;
-                viewport.y = start;
-                viewport.height = (end - start) as u32;
+                scroll.vertical = (viewport.y - y) as f32;
                 buffer.set_size(Some(b.width as f32), Some(viewport.height as f32));
                 buffer.set_scroll(scroll);
                 buffer.shape_until_scroll(&mut self.fonts, false);
@@ -858,13 +1000,12 @@ impl Renderer {
                 s * 16. / 14.,
             );
             write(card.summary, &card.detail, MUTED, Weight::NORMAL, s);
-            if card.overflow > 0 {
-                let top = px(54.);
-                let height = (card.summary.y as u32 + card.summary.height)
-                    .saturating_sub(card.overflow + top);
+            if card.overflow > 0 && vp.height > 0 {
+                let top = vp.y as u32;
+                let height = vp.height;
                 let thumb = height as f32 * height as f32 / (height + card.overflow) as f32;
-                let y = top as f32
-                    + (height as f32 - thumb) * card.scroll as f32 / card.overflow as f32;
+                let y =
+                    top as f32 + (height as f32 - thumb) * scroll_y as f32 / card.overflow as f32;
                 if let Some(r) =
                     tiny_skia::Rect::from_xywh((b.width - px(9.)) as f32, y, 2. * s, thumb)
                 {
@@ -928,30 +1069,7 @@ impl Renderer {
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
                     pencil(&mut p, x, y);
-                    let pending = command.is_empty();
-                    let width = self.text(
-                        &mut p,
-                        r,
-                        if pending {
-                            c.text(PlaceholderInput)
-                        } else {
-                            command
-                        },
-                        if pending { MUTED } else { INK },
-                        (14. * s, Weight::NORMAL, Align::Left),
-                        !pending,
-                    );
-                    let caret = r.x
-                        + if pending {
-                            0
-                        } else {
-                            width.min(r.width as i32)
-                        };
-                    if let Some(cursor) =
-                        tiny_skia::Rect::from_xywh(caret as f32, y - 9. * s, 1.5 * s, 18. * s)
-                    {
-                        p.fill_rect(cursor, &paint(INK), Transform::identity(), None);
-                    }
+                    self.editor(&mut p, r, command, c.text(PlaceholderInput), s);
                 } else {
                     pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
                 }
@@ -1065,7 +1183,7 @@ impl Renderer {
                 self.wrapped(
                     &mut p,
                     layout.status,
-                    c.text(key),
+                    c.text(layout.notice.unwrap_or(key)),
                     s,
                     Weight::SEMIBOLD,
                     Align::Left,
@@ -1235,6 +1353,13 @@ impl Renderer {
             damage: vec![],
             scale: s,
         };
+        if let Some(p) = cues.pointing {
+            let (x, y) = point(p);
+            if let Some(ring) = PathBuilder::from_circle(x, y, 10.) {
+                marks.mark(&ring, 4.);
+                outline(marks.pixels, &ring);
+            }
+        }
         // #7DD3FC. Taper by sample order even for a single burst of equal timestamps.
         for (i, pair) in cues.trail.windows(2).enumerate() {
             let (x, y) = point(pair[0].0);
@@ -1376,6 +1501,51 @@ mod tests {
                 }),
             ),
         ]
+    }
+
+    #[test]
+    fn scrolled_preedit_keeps_the_mark_and_selection_in_the_editor() {
+        let mut renderer = Renderer::new();
+        for scale in [1., 2.] {
+            let px = |v: f32| (v * scale) as u32;
+            let field = Rect {
+                x: 8,
+                y: 4,
+                width: px(96.),
+                height: px(32.),
+            };
+            let prefix = "a😀".repeat(24);
+            let text = format!("{prefix}にほん suffix");
+            let start = prefix.len();
+            let mark = start..start + "にほん".len();
+            let mut paint = |selected| {
+                let mut image = Pixmap::new(field.width + 16, field.height + 8).unwrap();
+                EDITOR_RANGES.set(Some(EditorRanges {
+                    marked: mark.clone(),
+                    selected,
+                }));
+                renderer.editor(&mut image, field, &text, "", scale);
+                assert!(EDITOR_RANGES.take().is_none());
+                let anchor = CANDIDATE.take().unwrap();
+                (image, anchor)
+            };
+            let (image, left) = paint(start..start);
+            let (_, selection) = paint(start..mark.end);
+            let (_, right) = paint(mark.end..mark.end);
+            assert_eq!(left.width, 0);
+            assert_eq!(right.width, 0);
+            assert!(selection.width > 0);
+            assert_eq!(left.x, selection.x);
+            assert_eq!(right.x, selection.x + selection.width as i32);
+            let y = (left.y + left.height as i32) as u32;
+            let underline = |x| image.pixel(x, y).unwrap().blue() == GLASS_GLOW.b();
+            assert!((left.x as u32..right.x as u32).all(underline));
+            assert!((0..image.width()).all(|x| {
+                (0..image.height()).all(|y| {
+                    field.contains(x as i32, y as i32) || image.pixel(x, y).unwrap().alpha() == 0
+                })
+            }));
+        }
     }
 
     #[test]

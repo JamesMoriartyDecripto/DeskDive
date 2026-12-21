@@ -15,6 +15,7 @@ use super::usage::Billing;
 use crate::{
     config::EpochSnapshot,
     control::{ExecutionMode, ResultMsg},
+    desktop::{NormPoint, Observation},
     frame::{FrameDelivery, FrameGate, FrameReason},
     models::{
         Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, Pcm, Speech, SpeechEvent,
@@ -158,7 +159,19 @@ impl Connection {
 }
 
 const MAX_COALESCED_OBSERVATIONS: usize = 64;
-type EncodedFrame = (u64, u64, Result<Option<String>, ModelError>);
+
+enum View {
+    Screen,
+    Mark { clean: Arc<image::RgbaImage> },
+    Clear,
+}
+
+struct EncodedFrame {
+    id: u64,
+    revision: u64,
+    view: View,
+    data: Result<Option<String>, ModelError>,
+}
 
 const IMAGE_BUDGET: u64 = 128;
 const CONTEXT_BUDGET: u64 = 96_000;
@@ -214,6 +227,7 @@ pub(in crate::models) struct Live {
     routed: bool,
     vision_max_edge: Option<u32>,
     blocks: bool,
+    still: bool,
     prefixes: Prefixes,
     usage: UsageMeter,
     billing: Billing,
@@ -239,6 +253,7 @@ impl Live {
             routed,
             vision_max_edge,
             blocks: false,
+            still: false,
             prefixes: Default::default(),
             usage: Default::default(),
             billing: Default::default(),
@@ -268,7 +283,8 @@ impl Live {
             .connect_metered("", retry, Some(&self.usage))
             .await?;
         let wire = (self.wire)();
-        let tools = brain.then(|| declarations(self.motor, prefix.execution_mode, self.blocks));
+        let tools =
+            brain.then(|| declarations(self.motor, prefix.execution_mode, self.blocks, self.still));
         wire.setup(&mut socket, prefix, tools).await?;
         Ok(Connection {
             socket,
@@ -339,6 +355,7 @@ impl Live {
             prefixes: self.prefixes.clone(),
             audio_policy: connection.wire.audio_policy(),
             blocks: self.blocks,
+            still: self.still,
             usage: self.usage.clone(),
             motor: self.motor,
             ..Default::default()
@@ -399,8 +416,21 @@ impl Live {
                         )
                         .await?;
                 }
-                if let Some((id, revision, result)) = ready_frame.take() {
-                    let Some(data) = result? else {
+                if let Some(EncodedFrame {
+                    id,
+                    revision,
+                    view,
+                    data,
+                }) = ready_frame.take()
+                {
+                    // A tool or terminal packet can retire the hold while the
+                    // blocking encoder finishes. Never publish that late mark.
+                    if matches!(view, View::Mark { .. })
+                        && session.clean_source != Some((id, revision))
+                    {
+                        break;
+                    }
+                    let Some(data) = data? else {
                         session
                             .delivered(
                                 &destination,
@@ -413,20 +443,25 @@ impl Live {
                                 },
                             )
                             .await?;
+                        session.clean_source = Some((id, revision));
                         self.usage.record_skipped_frame();
                         break;
                     };
-                    connection.dispatch(&ctx, Outbound::Image(data)).await?;
-                    session.gate.mark_sent(id);
+                    session.send_image(&ctx, &mut connection, data).await?;
+                    match view {
+                        View::Mark { clean } => session.marked_source = Some(clean),
+                        View::Screen | View::Clear => {
+                            session.marked_source = None;
+                            session.gate.mark_sent(id);
+                            if matches!(view, View::Screen) {
+                                session.clean_source = Some((id, revision));
+                                next_frame = Instant::now() + Duration::from_secs(1);
+                            }
+                        }
+                    }
                     session
                         .delivered(&destination, FrameDelivery::Sent(id))
                         .await?;
-                    self.usage.record_image();
-                    session.images += 1;
-                    if session.images >= IMAGE_BUDGET {
-                        session.request_rotation(EpochRotationReason::ImageBudget);
-                    }
-                    next_frame = Instant::now() + Duration::from_secs(1);
                     session.scene.observation_id = Some(id);
                     session.scene.revision = revision;
                     // An ambient video frame on its own does not start a response.
@@ -501,6 +536,7 @@ impl Live {
                         prefixes: self.prefixes.clone(),
                         audio_policy: connection.wire.audio_policy(),
                         blocks: self.blocks,
+                        still: self.still,
                         usage: self.usage.clone(),
                         motor: self.motor,
                         seq: session.seq,
@@ -520,6 +556,10 @@ impl Live {
                     events.emit(BrainEvent::BarrierReady(rotation)).await?;
                     session.offer = Some(Instant::now() + Duration::from_millis(500));
                 }
+            }
+            if !session.pointing.is_empty() && session.encoding.is_empty() && ready_frame.is_none()
+            {
+                session.admit_pointing(connection.vision_max_edge);
             }
             if open
                 && session.encoding.is_empty()
@@ -548,7 +588,9 @@ impl Live {
                 && !(open
                     && matches!(
                         tokio::task::unconstrained(Pin::new(&mut input).peek()).now_or_never(),
-                        Some(Some(BrainInput::Observation { .. }))
+                        Some(Some(
+                            BrainInput::Observation { .. } | BrainInput::Pointing { .. }
+                        ))
                     ))
                 && let Some(trigger) = connection.after_screen.take()
             {
@@ -619,14 +661,44 @@ impl Live {
     }
 }
 
+fn pointing_view(
+    pixels: &image::RgbaImage,
+    point: NormPoint,
+) -> Result<Arc<image::RgbaImage>, ModelError> {
+    let (width, height) = pixels.dimensions();
+    let (cx, cy) = point
+        .to_pixel(crate::desktop::Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })
+        .map_err(|_| invalid_response())?;
+    let mut view = pixels.clone();
+    for dy in -12..=12 {
+        for dx in -12..=12 {
+            let radius = dx * dx + dy * dy;
+            let color = match radius {
+                0..=4 | 81..=121 => [255, 57, 56, 255],
+                64..=80 | 122..=144 => [255; 4],
+                _ => continue,
+            };
+            if let Some(pixel) = view.get_pixel_mut_checked((cx + dx) as u32, (cy + dy) as u32) {
+                *pixel = image::Rgba(color);
+            }
+        }
+    }
+    Ok(Arc::new(view))
+}
+
 fn next_connection() -> crate::models::ConnectionId {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     crate::models::ConnectionId(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-fn declarations(motor: MotorMode, mode: ExecutionMode, blocks: bool) -> Vec<Value> {
-    let mut list = history::declarations_for_mode(motor, mode, blocks);
+fn declarations(motor: MotorMode, mode: ExecutionMode, blocks: bool, still: bool) -> Vec<Value> {
+    let mut list = history::declarations_for_mode(motor, mode, blocks, still);
     if mode == ExecutionMode::Guide {
         for tool in &mut list {
             if tool["name"] == "inspect" {
@@ -638,6 +710,10 @@ fn declarations(motor: MotorMode, mode: ExecutionMode, blocks: bool) -> Vec<Valu
 }
 
 impl Brain for Live {
+    fn supports_pointing(&self) -> bool {
+        true
+    }
+
     fn retire_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             self.prefixes.lock().unwrap().remove(session_id);
@@ -648,7 +724,8 @@ impl Brain for Live {
     }
 
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
-        let client = self.clone();
+        let mut client = self.clone();
+        client.still = crate::models::brain::still_enabled();
         output(ctx.clone(), move |events| async move {
             client.run(ctx, input, Destination::Brain(events)).await
         })
@@ -676,6 +753,7 @@ impl Speech for Live {
 struct Session {
     audio_policy: AudioPolicy,
     blocks: bool,
+    still: bool,
     epoch: Option<PromptEpoch>,
     rotation: Option<EpochRotation>,
     replacement: Option<Arc<EpochSnapshot>>,
@@ -683,6 +761,9 @@ struct Session {
     offer: Option<Instant>,
     granted: bool,
     gate: FrameGate,
+    clean_source: Option<(u64, u64)>,
+    // Retain only the clean pixels behind a currently visible mark.
+    marked_source: Option<Arc<image::RgbaImage>>,
     images: u64,
     usage: UsageMeter,
     audio: bool,
@@ -691,7 +772,8 @@ struct Session {
     encoding: FuturesUnordered<BoxFuture<'static, EncodedFrame>>,
     awaiting_turn: bool,
     done_while_pending: bool,
-    latest: Option<(crate::desktop::Observation, u64)>,
+    latest: Option<(Observation, u64)>,
+    pointing: VecDeque<(Observation, u64, Option<NormPoint>)>,
     deferred_tools: VecDeque<(String, ResultMsg)>,
     scene: tools::Scene,
     seq: u64,
@@ -736,6 +818,21 @@ impl Session {
         Ok(())
     }
 
+    async fn send_image(
+        &mut self,
+        ctx: &Ctx,
+        connection: &mut Connection,
+        data: String,
+    ) -> Result<(), ModelError> {
+        connection.dispatch(ctx, Outbound::Image(data)).await?;
+        self.usage.record_image();
+        self.images += 1;
+        if self.images >= IMAGE_BUDGET {
+            self.request_rotation(EpochRotationReason::ImageBudget);
+        }
+        Ok(())
+    }
+
     async fn delivered(
         &mut self,
         destination: &Destination,
@@ -774,6 +871,7 @@ impl Session {
             && self.pending.is_empty()
             && self.deferred_tools.is_empty()
             && self.encoding.is_empty()
+            && self.pointing.is_empty()
             && (self.latest.is_none() || !self.can_upload())
     }
 
@@ -782,26 +880,76 @@ impl Session {
         self.granted = false;
     }
 
+    // Edges bypass the static-scene gate. Only the usual successful dispatch
+    // path above can acknowledge either the mark or its clean replacement.
+    fn admit_pointing(&mut self, edge: u32) {
+        while let Some((source, revision, position)) = self.pointing.pop_front() {
+            let id = source.observation_id;
+            let (view, pixels) = match position {
+                Some(_) if self.clean_source == Some((id, revision)) => (
+                    View::Mark {
+                        clean: source.frame.clone(),
+                    },
+                    source.frame,
+                ),
+                None if self.scene.observation_id == Some(id)
+                    && self.scene.revision == revision =>
+                {
+                    let Some(clean) = &self.marked_source else {
+                        continue;
+                    };
+                    (View::Clear, clean.clone())
+                }
+                _ => continue,
+            };
+            self.encoding.push(
+                async move {
+                    let data = async {
+                        let pixels = if let Some(point) = position {
+                            tokio::task::spawn_blocking(move || pointing_view(&pixels, point))
+                                .await
+                                .map_err(|_| invalid_response())??
+                        } else {
+                            pixels
+                        };
+                        media::realtime_jpeg(pixels, edge).await.map(Some)
+                    }
+                    .await;
+                    EncodedFrame {
+                        id,
+                        revision,
+                        view,
+                        data,
+                    }
+                }
+                .boxed(),
+            );
+            break;
+        }
+    }
+
     fn admit_latest(&mut self, edge: u32) {
         if let Some((observation, revision)) = self.latest.take() {
             let decision = self.gate.observe(&observation);
-            let skip = !decision.send_frame
+            let skip = self.marked_source.is_none()
+                && !decision.send_frame
                 && decision.reason == FrameReason::Unchanged
                 && self.gate.last_sent_observation_id().is_some()
                 && self.scene.revision == revision;
             self.encoding.push(
                 async move {
-                    (
-                        observation.observation_id,
+                    EncodedFrame {
+                        id: observation.observation_id,
                         revision,
-                        if skip {
+                        view: View::Screen,
+                        data: if skip {
                             Ok(None)
                         } else {
                             media::realtime_jpeg(observation.frame, edge)
                                 .await
                                 .map(Some)
                         },
-                    )
+                    }
                 }
                 .boxed(),
             );
@@ -851,7 +999,10 @@ impl Session {
                 }
             }
             if drained {
-                self.admit_latest(connection.vision_max_edge);
+                self.admit_pointing(connection.vision_max_edge);
+                if self.encoding.is_empty() {
+                    self.admit_latest(connection.vision_max_edge);
+                }
                 return Ok(());
             }
             tokio::task::consume_budget().await;
@@ -928,6 +1079,7 @@ impl Session {
         ctx: &Ctx,
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
+        self.clean_source = None;
         self.done_while_pending = false;
         self.awaiting_turn = false;
         self.stage_transcripts();
@@ -974,6 +1126,31 @@ impl Session {
                     && self.quiet()
                 {
                     self.granted = true;
+                }
+                return Ok(());
+            }
+            BrainInput::Pointing {
+                epoch,
+                observation,
+                scene_revision,
+                cue,
+            } => {
+                if self.epoch == Some(epoch)
+                    && cue.observation_id == observation.observation_id
+                    && (cue.point.is_none()
+                        || self.clean_source == Some((cue.observation_id, scene_revision)))
+                    && self.can_upload()
+                {
+                    if let Some((last, revision, Some(point))) = self.pointing.back_mut()
+                        && last.observation_id == cue.observation_id
+                        && *revision == scene_revision
+                        && let Some(next) = cue.point
+                    {
+                        *point = next;
+                    } else {
+                        self.pointing
+                            .push_back((observation, scene_revision, cue.point));
+                    }
                 }
                 return Ok(());
             }
@@ -1334,11 +1511,19 @@ impl Session {
             connection.after_screen = None;
             self.revoke();
             self.invalidate();
+            // Barge-in keeps this socket. Erase a visible cue without crediting
+            // the retired observation to the next turn.
+            if let Some(clean) = self.marked_source.take() {
+                let data = media::realtime_jpeg(clean, connection.vision_max_edge).await?;
+                self.send_image(ctx, connection, data).await?;
+            }
         }
         Ok(Some(invalidated))
     }
     fn invalidate(&mut self) {
         self.encoding.clear();
+        self.pointing.clear();
+        self.clean_source = None;
         self.latest = None;
         self.scene = tools::Scene::default();
         self.gate = FrameGate::default();
@@ -1383,16 +1568,17 @@ impl Session {
                 return Err(ModelError::Protocol("Duplicate Live tool call id".into()));
             }
             let tool = if name == "observe" { "inspect" } else { &name };
-            let update = if !history::tool_allowed(tool, ctx.execution_mode, self.blocks) {
-                Err(ModelError::Protocol(
-                    "The current execution mode or profile does not permit this tool".into(),
-                )
-                .into())
-            } else {
-                args.map_err(tools::ToolError::from)
-                    .and_then(|args| tools::checked(self.motor, tool, args, false))
-                    .map(|(update, _)| update)
-            };
+            let update =
+                if !history::tool_allowed(tool, ctx.execution_mode, self.blocks, self.still) {
+                    Err(ModelError::Protocol(
+                        "The current execution mode or profile does not permit this tool".into(),
+                    )
+                    .into())
+                } else {
+                    args.map_err(tools::ToolError::from)
+                        .and_then(|args| tools::checked(self.motor, tool, args, false))
+                        .map(|(update, _)| update)
+                };
             batch.push((id, name, update));
         }
         if batch.is_empty() {
@@ -1429,6 +1615,9 @@ impl Session {
             return Ok(());
         }
 
+        // Do not let a queued motion overtake the owner's transition to a
+        // review or action. Its explicit clean replacement is still eligible.
+        self.clean_source = None;
         self.malformed_calls = 0;
         for (id, name, update) in batch {
             let authority = TurnAuthority {

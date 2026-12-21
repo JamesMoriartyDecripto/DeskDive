@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{DesktopError, PILL_PROPERTY, window_class};
+use super::{DesktopError, PILL_PROPERTY, win32_plan, window_class};
 use crate::desktop::focus::{FocusCandidate, executable_basename};
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -103,15 +103,9 @@ fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
         1
     }
 
-    let mut out = Vec::new();
-    let ok = unsafe { EnumWindows(Some(collect), (&raw mut out) as LPARAM) };
-    if ok == 0 {
-        return Err(DesktopError::Backend(format!(
-            "EnumWindows failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    Ok(out)
+    win32_plan::enumerate_windows(|out| unsafe {
+        EnumWindows(Some(collect), std::ptr::from_mut(out) as LPARAM)
+    })
 }
 
 fn parse_hwnd_id(id: &str) -> Option<usize> {
@@ -138,32 +132,35 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
                 "focus_window failed: window {id} is no longer open"
             )));
         }
-        if IsIconic(hwnd) != 0 {
-            ShowWindowAsync(hwnd, SW_RESTORE);
+        if IsIconic(hwnd) != 0 && ShowWindowAsync(hwnd, SW_RESTORE) == 0 {
+            return Err(DesktopError::Backend(format!(
+                "ShowWindowAsync failed to restore window {id}"
+            )));
         }
     }
     if cancelled.load(Ordering::Acquire) {
         return Err(DesktopError::Cancelled);
     }
-    // A background process may only take the foreground under the rules
-    // documented for SetForegroundWindow; a long-lived MCP or daemon process
-    // usually keeps that right for its first activation only. A refusal is
-    // therefore not fatal: report `Ok(false)` so the caller can fall back to
-    // its native activation path, and let exact-ID verification decide.
-    unsafe {
-        SetForegroundWindow(hwnd);
+    // The shell or the restore may have activated the target in the meantime.
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return Ok(true);
     }
-    // SetForegroundWindow can settle asynchronously (and occasionally reports
-    // a refusal for a window that still comes to the front), so wait briefly
-    // for the foreground handle to reflect the target before deciding.
+    // An accepted request can settle asynchronously. Sample the actual HWND
+    // even when another window has the same title.
+    let accepted = unsafe { SetForegroundWindow(hwnd) } != 0;
     let deadline = Instant::now() + FOREGROUND_SETTLE_TIMEOUT;
-    while unsafe { GetForegroundWindow() } != hwnd && Instant::now() < deadline {
+    let mut foreground = unsafe { GetForegroundWindow() };
+    while accepted && foreground != hwnd && Instant::now() < deadline {
         if cancelled.load(Ordering::Acquire) {
             return Err(DesktopError::Cancelled);
         }
         std::thread::sleep(FOREGROUND_SETTLE_POLL);
+        foreground = unsafe { GetForegroundWindow() };
     }
-    Ok(unsafe { GetForegroundWindow() } == hwnd)
+    if cancelled.load(Ordering::Acquire) {
+        return Err(DesktopError::Cancelled);
+    }
+    win32_plan::activation_result(raw, accepted, foreground as usize)
 }
 
 pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
@@ -273,6 +270,7 @@ mod tests {
         let own_title = format!("DeskDiveFocusEnumTest-{pid}");
         let pill_title = format!("DeskDiveFocusPillTest-{pid}");
         let own = create_window(&own_title);
+        let second = create_window(&own_title);
         let pill = create_window(&pill_title);
         unsafe {
             assert_ne!(
@@ -285,6 +283,13 @@ mod tests {
 
         let candidates = enumerate_visible_windows().expect("EnumWindows should succeed");
         let own_id = format!("{:p}", own.0);
+        let second_id = format!("{:p}", second.0);
+        assert_ne!(own_id, second_id);
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.id == second_id && c.title == own_title)
+        );
         let found = candidates
             .iter()
             .find(|c| c.id == own_id)

@@ -2,7 +2,7 @@
 use super::{
     ModelError, ProfileConfig, anthropic, deepseek,
     history::HttpEpoch,
-    media, ollama, openai_compat,
+    media, ollama, openai_compat, trace,
     transport::{AttemptError, Transport, disable_thinking, invalid_response},
 };
 use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
@@ -46,7 +46,10 @@ pub(in crate::models) struct Call {
 
 impl Call {
     pub fn args(&self) -> Result<Value, ModelError> {
-        serde_json::from_str(&self.arguments).map_err(|_| invalid_response())
+        trace::json("arguments", Some(self), self.arguments.len(), || {
+            serde_json::from_str(&self.arguments)
+        })
+        .map_err(|_| invalid_response())
     }
 }
 

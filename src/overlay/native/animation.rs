@@ -193,6 +193,7 @@ impl FeedbackInbox {
 
 #[derive(Default, PartialEq)]
 pub(in crate::overlay) struct Cues {
+    pub pointing: Option<Point>,
     pub trail: Vec<(Point, f32)>,
     pub landing: Option<(Point, f32)>,
     pub paths: Vec<(Point, Point)>,

@@ -673,6 +673,19 @@ impl Popover {
             if let Some((picker, _, _)) = &self.picker {
                 sheet.choices(model, picker, self.skin_notice);
             } else {
+                for (key, ink) in [
+                    self.pause_cause.map(|cause| (cause.message_key(), PAUSE)),
+                    self.sharing_annotations
+                        .then_some((MsgKey::ShareAnnotationsActive, SECONDARY)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let label = sheet.label(locale.text(key), Type::Hint, sheet.right - 32.);
+                    let y = sheet.y + 6.;
+                    sheet.y = y + label.height + 2.;
+                    sheet.text(label, 24., y, ink);
+                }
                 sheet.main(model, style, self.last_visible);
             }
             let height = px(sheet.y + 16.);

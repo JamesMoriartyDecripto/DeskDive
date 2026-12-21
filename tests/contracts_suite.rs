@@ -16,6 +16,29 @@ use deskdive::{
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::json;
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+use deskdive::desktop;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[path = "../src/desktop/wayland/physical.rs"]
+mod physical;
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[tokio::test]
+async fn unavailable_evdev_stream_never_attests_input() {
+    use deskdive::desktop::{DesktopError, InterventionSource};
+    use futures::StreamExt;
+    assert_eq!(
+        serde_json::to_value(InterventionSource::Evdev).unwrap(),
+        "Evdev"
+    );
+    let mut events = physical::events();
+    assert!(matches!(
+        events.next().await,
+        Some(Err(DesktopError::Unavailable(_)))
+    ));
+    assert!(events.next().await.is_none());
+}
+
 #[test]
 fn shared_providers_keep_secrets_out_of_toml_and_debug() {
     let config: AppConfig = toml::from_str(
@@ -41,6 +64,123 @@ fn shared_providers_keep_secrets_out_of_toml_and_debug() {
     assert!(!config.control.action_block_enabled);
     assert!(toml::from_str::<ProviderConfig>("kind='openai'\napi_key='private'").is_err());
     assert_eq!(format!("{:?}", SecretValue::new("private")), "[REDACTED]");
+}
+
+#[test]
+fn old_control_status_and_typed_pause_codes_round_trip() {
+    use deskdive::control::{ControlStatus, PauseCause, ReviewRejection};
+    let old = json!({
+        "state":"ready","session_id":"test","generation_id":1,"scene_revision":0,
+        "observation_id":null,"next_seq":1,"review_id":null
+    });
+    let mut status: ControlStatus = serde_json::from_value(old).unwrap();
+    assert_eq!(status.pause_cause, None);
+    assert!(
+        serde_json::to_value(&status)
+            .unwrap()
+            .get("pause_cause")
+            .is_none()
+    );
+    for (cause, code) in [
+        (PauseCause::Operator, json!("operator")),
+        (PauseCause::PhysicalTakeover, json!("physical_takeover")),
+        (PauseCause::ExternalInput, json!("external_input")),
+        (PauseCause::MonitorLost, json!("monitor_lost")),
+        (PauseCause::NoProgress, json!("no_progress")),
+        (
+            PauseCause::Review(ReviewRejection::EvidenceUnavailable),
+            json!({"review":"evidence_unavailable"}),
+        ),
+    ] {
+        status.pause_cause = Some(cause);
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["pause_cause"], code);
+        assert_eq!(
+            serde_json::from_value::<ControlStatus>(wire).unwrap(),
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_focus_needs_explicit_confirmation_and_never_supplies_evidence() {
+    use deskdive::{
+        control::{ControlConfig, UnknownTextFocus},
+        desktop::{DesktopBackend, TextEntryEvidence},
+    };
+    assert_eq!(
+        ControlConfig::default().unknown_text_focus,
+        UnknownTextFocus::Block
+    );
+    let parse = |value| {
+        AppConfig::from_toml_str(&format!(
+            "[routing]\n[control]\nunknown_text_focus = '{value}'"
+        ))
+    };
+    assert_eq!(
+        ControlConfig::from(&parse("confirm").unwrap()).unknown_text_focus,
+        UnknownTextFocus::Confirm
+    );
+    assert!(parse("allow").is_err());
+    assert_eq!(
+        Harness::default().text_entry_evidence().await.unwrap(),
+        TextEntryEvidence::Unavailable
+    );
+}
+
+#[test]
+fn screenshots_are_optional_and_round_trip_as_v1_settings() {
+    assert_eq!(AppConfig::default().screenshots.dir, None);
+    let app = AppConfig::from_toml_str("[routing]\n[screenshots]\ndir = 'captures'").unwrap();
+    assert_eq!(
+        app.screenshots.dir.as_deref(),
+        Some(std::path::Path::new("captures"))
+    );
+    assert_eq!(
+        AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
+        app
+    );
+    assert!(AppConfig::from_toml_str("[routing]\n[screenshots]\ndir = ''").is_err());
+}
+
+#[tokio::test]
+async fn read_only_updates_survive_capture_only_but_input_and_still_export_do_not() {
+    use deskdive::control::{ControlError, ResultMsg};
+    let io = Arc::new(Harness::default());
+    io.capture_only
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let owner = io.start().await;
+    let submit = |update| async {
+        owner
+            .submit(envelope(&owner.status().await.unwrap()), update)
+            .await
+    };
+    assert!(matches!(
+        submit(Update::Ready(Action::Inspect { target: None })).await,
+        Ok(ResultMsg::Executed { .. })
+    ));
+    assert!(matches!(
+        submit(Update::Ready(Action::Text("x".into()))).await,
+        Err(ControlError::Desktop(_))
+    ));
+    assert!(serde_json::to_value(Update::StillExport).is_err());
+    assert!(serde_json::from_value::<Update>(json!("still_export")).is_err());
+    assert!(serde_json::from_value::<ActionBlock>(json!(["still_export"])).is_err());
+    for update in [
+        Update::StillExport,
+        Update::SemanticAction {
+            intent: "save_screenshot".into(),
+            target: "screen".into(),
+            expected_effect: "save".into(),
+        },
+    ] {
+        assert!(ControlValidation::update(&update).is_err());
+        assert!(matches!(
+            submit(update).await,
+            Err(ControlError::InvalidRequest(_))
+        ));
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -108,6 +248,131 @@ fn block_and_annotation_sizes_are_bounded() {
 }
 
 #[test]
+fn v2_keeps_the_old_submission_closed_and_negotiates_options_separately() {
+    use deskdive::{
+        daemon::{IPC_PROTOCOL_VERSION, IpcResponse},
+        host::{PostAction, SubmitOptions},
+    };
+    assert_eq!(IPC_PROTOCOL_VERSION, 2);
+    let mut wire = json!({"submit":{
+        "envelope":{"session_id":"s","generation_id":1,"seq":1,"command_id":"c",
+                    "observation_id":null,"scene_revision":0},
+        "update":{"ready":"clear"},"owner":null
+    }});
+    let submit: IpcRequest = serde_json::from_value(wire.clone()).unwrap();
+    let bytes = rmp_serde::to_vec_named(&submit).unwrap();
+    assert_eq!(
+        rmp_serde::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        wire
+    );
+    wire["submit"]["options"] = json!({});
+    assert!(serde_json::from_value::<IpcRequest>(wire.clone()).is_err());
+    let mut upgraded = json!({"submit_with_options":wire["submit"]});
+    let IpcRequest::SubmitWithOptions { options, .. } =
+        serde_json::from_value(upgraded.clone()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(serde_json::to_value(options).unwrap(), json!({}));
+    assert_eq!(
+        options,
+        SubmitOptions {
+            post_action: PostAction::Automatic,
+            return_observation: false
+        }
+    );
+    upgraded["submit_with_options"]["options"]["extra"] = json!(true);
+    assert!(serde_json::from_value::<IpcRequest>(upgraded).is_err());
+    assert_eq!(
+        serde_json::to_value(IpcRequest::SubmitCapabilities).unwrap(),
+        json!("submit_capabilities")
+    );
+    assert_eq!(
+        serde_json::to_value(IpcResponse::SubmitCapabilities { options: false }).unwrap(),
+        json!({"submit_capabilities":{"options":false}})
+    );
+}
+
+#[tokio::test]
+async fn unsupported_submit_options_are_rejected_before_dispatch() {
+    use deskdive::host::{Host, HostError, PostAction, SubmissionOutcome, SubmitOptions};
+    use deskdive::{
+        daemon::{DaemonServer, IpcResponse},
+        telemetry::JsonlLedger,
+    };
+    let io = Arc::new(Harness::default());
+    let owner = io.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::new(
+        owner,
+        io.clone(),
+        dir.path().join("config.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap();
+    let host = server.host();
+    let before = host.status().await.unwrap();
+    let update = Update::Ready(Action::Text("once".into()));
+    assert_eq!(
+        server.request(IpcRequest::SubmitCapabilities).await,
+        IpcResponse::SubmitCapabilities { options: true }
+    );
+    assert!(matches!(
+        server
+            .request(IpcRequest::SubmitWithOptions {
+                envelope: envelope(&before),
+                update: update.clone(),
+                owner: None,
+                options: SubmitOptions::default()
+            })
+            .await,
+        IpcResponse::Error { .. }
+    ));
+    for (post_action, return_observation) in [
+        (PostAction::ClientManaged, false),
+        (PostAction::ClientManaged, true),
+        (PostAction::Automatic, true),
+    ] {
+        let options = SubmitOptions {
+            post_action,
+            return_observation,
+        };
+        assert!(matches!(
+            host.submit_with_options(None, envelope(&before), update.clone(), options)
+                .await,
+            Err(HostError::Invalid(_))
+        ));
+    }
+    assert_eq!(host.status().await.unwrap(), before);
+    let reply = host
+        .submit_with_options(None, envelope(&before), update, SubmitOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(reply.outcome, SubmissionOutcome::Applied { .. }));
+    assert!(reply.observation.is_none());
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    let response = IpcResponse::SubmittedWithOptions(reply);
+    let wire = rmp_serde::to_vec_named(&response).unwrap();
+    assert_eq!(
+        rmp_serde::from_slice::<IpcResponse>(&wire).unwrap(),
+        response
+    );
+}
+
+#[test]
+fn current_status_accepts_supported_locales_and_defaults_unknown_tags_to_english() {
+    use deskdive::{daemon::RuntimeSettings, i18n::Locale};
+    for &locale in &Locale::ALL {
+        let settings: RuntimeSettings =
+            serde_json::from_value(json!({"locale":locale.tag()})).unwrap();
+        assert_eq!(settings.locale, locale);
+    }
+    let future: RuntimeSettings = serde_json::from_value(json!({"locale":"xx-Future"})).unwrap();
+    assert_eq!(future.locale, Locale::En);
+}
+
+#[test]
 fn legacy_capabilities_and_daemon_requests_cannot_grant_confirmation() {
     let caps: Capabilities = serde_json::from_value(json!({
         "capture": true, "capture_exclusion": true,
@@ -138,6 +403,42 @@ fn history_rejects_extra_payload_fields() {
     assert!(serde_json::from_value::<HistoryRecord>(record.clone()).is_ok());
     record["transcript"] = json!("private");
     assert!(serde_json::from_value::<HistoryRecord>(record).is_err());
+}
+
+#[test]
+fn legacy_config_and_plain_run_leave_optional_capabilities_off() {
+    use clap::Parser;
+    use deskdive::{
+        cli::{Cli, Command},
+        control::UnknownTextFocus,
+        host::{PostAction, SubmitOptions},
+    };
+    let app = AppConfig::from_toml_str(
+        "[routing]\nspeech='disabled'\nbrain='local'\nmotor='direct'\nverify='os'\n[profiles.local]\nadapter='openai-compat'\nmodel='test'\nendpoint='http://127.0.0.1:1234/v1'",
+    ).unwrap();
+    assert!(app.screenshots.dir.is_none() && !app.ui.share_annotations);
+    assert!(!app.control.conversational_pointing && !app.control.interrupt_on_external_input);
+    assert_eq!(app.control.unknown_text_focus, UnknownTextFocus::Block);
+    assert!(
+        !app.control.wayland_restore_token
+            && !app.control.wayland_input
+            && !app.control.wayland_monitor
+    );
+    assert!(!app.providers.is_empty());
+    assert!(
+        app.providers
+            .values()
+            .all(|p| p.http_headers.is_empty() && p.transcription_language.is_none())
+    );
+    assert_eq!(
+        SubmitOptions::default(),
+        SubmitOptions {
+            post_action: PostAction::Automatic,
+            return_observation: false
+        }
+    );
+    let cli = Cli::try_parse_from(["deskdive", "run"]).unwrap();
+    assert!(matches!(cli.command, Some(Command::Run { dev: false, .. })));
 }
 
 #[test]
@@ -461,6 +762,20 @@ fn cached_tokens_are_a_subset_and_unknown_pricing_stays_unknown() {
 }
 
 #[test]
+fn review_admission_keeps_only_a_numeric_id() {
+    use deskdive::control::AdmissionDecision;
+    let decision = AdmissionDecision::Review {
+        review_id: u64::MAX,
+    };
+    assert!(matches!(
+        decision,
+        AdmissionDecision::Review {
+            review_id: u64::MAX
+        }
+    ));
+}
+
+#[test]
 fn a_plan_exposes_only_the_pinned_physical_preview() {
     use deskdive::{
         control::{AdmissionDecision, ResolvedAction, ResolvedStep, ResultMsg},
@@ -536,6 +851,8 @@ fn a_plan_exposes_only_the_pinned_physical_preview() {
         action.planned().wire_payload(),
         json!({"status":"planned","observation_id":12})
     );
+    action.step = ResolvedStep::StillExport;
+    assert!(matches!(action.planned(), ResultMsg::Failed(_)));
 }
 
 #[test]
@@ -2158,4 +2475,179 @@ fn submission_outcome_round_trips_over_json_and_msgpack() {
             outcome
         );
     }
+}
+
+#[tokio::test]
+async fn still_feedback_is_correlated_and_never_attaches_the_last_observation() {
+    use deskdive::{
+        control::{ExecutionMode, ResultMsg},
+        models::BrainInput,
+    };
+    for mode in [
+        ExecutionMode::Standard,
+        ExecutionMode::StepConfirm,
+        ExecutionMode::Guide,
+        ExecutionMode::DryRun,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = support::config();
+        cfg.execution_mode = mode;
+        cfg.screenshots.dir = Some(dir.path().to_owned());
+        let io = Arc::new(Harness::default());
+        let control = io.start_with_config(cfg).await;
+        control
+            .command("describe this display".into())
+            .await
+            .unwrap();
+        wait_for_inputs(&io, 2).await;
+        let (_, brain) = io.brains.lock().unwrap()[0].clone();
+        for attempt in 0..2 {
+            let mut header = envelope(&control.status().await.unwrap());
+            let id = format!("still-{attempt}");
+            header.command_id = id.clone();
+            brain
+                .unbounded_send(BrainEvent::Update {
+                    envelope: header,
+                    update: Update::StillExport,
+                })
+                .unwrap();
+            if mode == ExecutionMode::StepConfirm && attempt == 0 {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while !io
+                        .scenes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| matches!(s.pill, deskdive::overlay::PillState::Reviewing(_)))
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                io.confirm(io.last_review().review_id);
+            }
+            wait_for_inputs(&io, 3 + attempt).await;
+            let inputs = io.brain_inputs.lock().unwrap();
+            let BrainInput::ToolResult { command_id, result } = &inputs[2 + attempt] else {
+                panic!("Unexpected image")
+            };
+            assert_eq!(*command_id, id);
+            if attempt == 0 && mode <= ExecutionMode::StepConfirm {
+                // Capture 1 was the initial prompt. Capture 2 is the export or the original review pin.
+                assert_eq!(result, &ResultMsg::StillExported { observation_id: 2 });
+                assert_eq!(
+                    result.wire_payload(),
+                    json!({"status":"still_exported","observation_id":2})
+                );
+            } else {
+                assert!(matches!(result, ResultMsg::Failed(_)), "{result:?}");
+            }
+            assert!(
+                !result
+                    .wire_payload()
+                    .to_string()
+                    .contains(dir.path().to_str().unwrap())
+            );
+            assert_eq!(inputs.len(), 3 + attempt);
+        }
+        let paths: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .collect();
+        assert_eq!(paths.len(), usize::from(mode <= ExecutionMode::StepConfirm));
+        if let Some(file) = paths.first() {
+            assert_eq!(file.extension().unwrap(), "png");
+            image::open(file).unwrap();
+        }
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn physical_hold_sends_cues_only_during_a_live_conversation_and_retires_before_review() {
+    use deskdive::{
+        control::{ExecutionMode, SessionState},
+        desktop::{DesktopBackend, InputKind, PointerState},
+        frame::FrameDelivery,
+        models::{BrainInput, ModelCapabilities},
+    };
+    let io = Arc::new(Harness {
+        capabilities: ModelCapabilities {
+            brain_video: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut original = io.observe(Default::default()).await.unwrap();
+    original.pointer = Some(PointerState {
+        point: NormPoint { x: 0.5, y: 0.5 },
+        left: false,
+        right: false,
+        scroll: 0,
+    });
+    io.observations.lock().unwrap().push_back(original.clone());
+    let mut cfg = support::config();
+    cfg.conversational_pointing = true;
+    cfg.execution_mode = ExecutionMode::StepConfirm;
+    let owner = io.start_with_config(cfg).await;
+    let key = |pressed| InputKind::Key {
+        key: "F8".into(),
+        pressed,
+    };
+    io.physical(key(true));
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Ready);
+    io.physical(key(false));
+    owner.command("describe this window".into()).await.unwrap();
+    wait_for_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    let epoch = start_epoch(&brain, 1, 1);
+    let header = envelope(&owner.status().await.unwrap());
+    let id = header.observation_id.unwrap();
+    brain
+        .unbounded_send(BrainEvent::FrameDelivery {
+            epoch,
+            delivery: FrameDelivery::Sent(id),
+        })
+        .unwrap();
+    brain
+        .unbounded_send(BrainEvent::TextDelta("ok".into()))
+        .unwrap();
+    tokio::task::yield_now().await;
+    io.physical(key(true));
+    io.physical(InputKind::Motion { dx: 20., dy: 0. });
+    io.physical(key(false));
+    wait_for_inputs(&io, 5).await;
+    {
+        let inputs = io.brain_inputs.lock().unwrap();
+        for (item, clear) in inputs[2..].iter().zip([false, false, true]) {
+            let BrainInput::Pointing {
+                epoch: active,
+                observation,
+                cue,
+                ..
+            } = item
+            else {
+                panic!("missing cue")
+            };
+            assert_eq!(*active, epoch);
+            assert_eq!(cue.observation_id, id);
+            assert_eq!(cue.point.is_none(), clear);
+            assert!(Arc::ptr_eq(&observation.frame, &original.frame));
+        }
+    }
+    io.physical(key(true));
+    wait_for_inputs(&io, 6).await;
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: header,
+            update: point_move(),
+        })
+        .unwrap();
+    wait_for_inputs(&io, 7).await;
+    assert!(
+        matches!(&io.brain_inputs.lock().unwrap()[6], BrainInput::Pointing {cue, ..} if cue.point.is_none())
+    );
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+    assert!(io.applied.lock().unwrap().is_empty());
 }

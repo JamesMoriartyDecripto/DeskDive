@@ -125,20 +125,33 @@ impl Watcher {
         self.status.borrow().clone()
     }
 
-    async fn capture(&self, cancel: &CancellationToken) -> Option<Observation> {
-        // Some surfaces exclude the HUD natively, others require a synchronized
-        // hide. Balance it even on capture failure, cancellation or timeout.
-        let frame = if self.overlay.hide_for_capture().await.is_ok() {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                frame = timeout(self.timeout, self.desktop.observe_passive(self.request.clone())) => frame.ok().and_then(Result::ok),
+    /// Take one private sample without advancing the foreground frame sequence.
+    pub async fn capture(&self, cancel: &CancellationToken) -> Option<Observation> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let sample = async {
+            self.overlay.hide_for_capture().await.ok()?;
+            if cancel.is_cancelled() {
+                return None;
             }
-        } else {
-            None
+            let frame = self
+                .desktop
+                .observe_passive(self.request.clone())
+                .await
+                .ok()?;
+            // The trait default delegates to observe(). Never accept that ID.
+            (frame.observation_id == 0).then_some(frame)
+        };
+        // Poll hide before cancellation so every restore has a matching request.
+        // A timeout or Stop can interrupt the read, never its restoration.
+        let frame = tokio::select! {
+            biased;
+            frame = timeout(self.timeout, sample) => frame.ok().flatten(),
+            _ = cancel.cancelled() => None,
         };
         self.overlay.restore_after_capture().await.ok()?;
-        frame
+        frame.filter(|_| !cancel.is_cancelled())
     }
 
     pub(super) async fn run(&self, cancel: CancellationToken) {

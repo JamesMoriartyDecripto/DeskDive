@@ -23,7 +23,15 @@ pub(in crate::models) fn guide_tool(name: &str) -> bool {
     )
 }
 
-pub(in crate::models) fn tool_allowed(name: &str, mode: ExecutionMode, blocks: bool) -> bool {
+pub(in crate::models) fn tool_allowed(
+    name: &str,
+    mode: ExecutionMode,
+    blocks: bool,
+    still: bool,
+) -> bool {
+    if name == "save_screenshot" {
+        return still && matches!(mode, ExecutionMode::Standard | ExecutionMode::StepConfirm);
+    }
     (mode != ExecutionMode::Guide || guide_tool(name)) && (blocks || name != "action_block")
 }
 
@@ -40,12 +48,13 @@ pub(in crate::models) fn declarations_for_mode(
     motor: super::MotorMode,
     mode: ExecutionMode,
     blocks: bool,
+    still: bool,
 ) -> Vec<Value> {
     let mut declarations = tools::declarations(motor);
     declarations.retain(|tool| {
         tool["name"]
             .as_str()
-            .is_some_and(|name| tool_allowed(name, mode, blocks))
+            .is_some_and(|name| tool_allowed(name, mode, blocks, still))
     });
     declarations
 }
@@ -314,6 +323,14 @@ impl StagedTurn {
                     text.chars().take(Self::TEXT_LIMIT).collect::<String>()
                 ),
             ),
+            BrainInput::ToolResult {
+                result: ResultMsg::StillExported { .. },
+                ..
+            } => return,
+            BrainInput::ToolResult {
+                result: ResultMsg::Failed(reason),
+                ..
+            } if reason == crate::control::STILL_EXPORT_UNAVAILABLE => return,
             BrainInput::ToolResult { result, .. } => {
                 let payload = result.wire_payload();
                 let status = payload["status"].as_str().unwrap_or("unknown");
@@ -695,11 +712,17 @@ impl HttpEpoch {
         calls: impl Iterator<Item = &'a Call> + Clone,
         chat: bool,
         blocks: bool,
+        still: bool,
     ) -> Result<(Vec<Update>, tools::FinishOnSuccess), tools::RejectedBatch> {
-        let allowed = |call: &Call| tool_allowed(&call.name, self.mode(), blocks);
+        let allowed = |call: &Call| tool_allowed(&call.name, self.mode(), blocks, still);
         if calls.clone().any(|c| !allowed(c)) {
             let reason = if self.mode() == ExecutionMode::Guide {
                 "Guide permits inspection and annotations only"
+            } else if calls
+                .clone()
+                .any(|c| c.name == "save_screenshot" && !allowed(c))
+            {
+                crate::control::STILL_EXPORT_UNAVAILABLE
             } else {
                 "Action blocks are disabled"
             };

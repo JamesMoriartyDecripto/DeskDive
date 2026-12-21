@@ -53,7 +53,7 @@ impl Transcriber {
         billing: Billing,
     ) -> Result<Self, ModelError> {
         let endpoint = profile.endpoint_url()?;
-        let transport = Transport::new(endpoint, key, "authorization")?;
+        let transport = Transport::new(endpoint, key, "authorization")?.with_http_headers(&billing);
         if transport.websocket() {
             return Err(ModelError::Config(
                 "Transcription requires an HTTP endpoint".into(),
@@ -82,6 +82,7 @@ impl Transcriber {
         controlled: bool,
     ) -> Result<String, ModelError> {
         let try_stream = self.streaming.load(Ordering::Relaxed);
+        let language = super::transcription_language(&self.billing);
         let send = async |stream| {
             let boundary = Uuid::new_v4().simple().to_string();
             let request = self
@@ -91,7 +92,7 @@ impl Transcriber {
                     "content-type",
                     format!("multipart/form-data; boundary={boundary}"),
                 )
-                .body(multipart(&boundary, &self.model, &pcm, stream));
+                .body(multipart(&boundary, &self.model, language, &pcm, stream));
             BoundedWire::start(
                 ctx,
                 &self.billing,
@@ -547,11 +548,20 @@ impl Transcriber {
 }
 
 // The frozen reqwest feature set omits multipart. Each upload has a fresh
-// boundary, a model field, an optional stream field, and a little-endian PCM WAV.
-fn multipart(boundary: &str, model: &str, pcm: &[i16], stream: bool) -> Vec<u8> {
+// boundary, model, optional language and stream fields, and a little-endian PCM WAV.
+fn multipart(
+    boundary: &str,
+    model: &str,
+    language: Option<&str>,
+    pcm: &[i16],
+    stream: bool,
+) -> Vec<u8> {
     let field =
         |name: &str| format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
     let mut bytes = format!("{}\r\n\r\n{model}\r\n", field("model")).into_bytes();
+    if let Some(language) = language {
+        bytes.extend(format!("{}\r\n\r\n{language}\r\n", field("language")).bytes());
+    }
     if stream {
         bytes.extend(format!("{}\r\n\r\ntrue\r\n", field("stream")).bytes());
     }

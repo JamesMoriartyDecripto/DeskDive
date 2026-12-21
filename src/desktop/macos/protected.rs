@@ -1,26 +1,96 @@
-#[derive(Debug, PartialEq, Eq)]
+use super::{DesktopError, TextEntryEvidence};
+use std::cell::RefCell;
+use tokio_util::sync::CancellationToken;
+
+tokio::task_local! {
+    static REVIEWED_FOCUS: RefCell<Option<TextEntryEvidence>>;
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn with_reviewed_focus<T>(
+    focus: TextEntryEvidence,
+    action: impl Future<Output = T>,
+) -> T {
+    REVIEWED_FOCUS
+        .scope(RefCell::new(Some(focus)), action)
+        .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtectedEntryReason {
     SecureInput,
     Untrusted,
     SecureField,
-    UnknownFocus,
+    Unsupported,
+    QueryFailed,
+}
+
+impl ProtectedEntryReason {
+    pub fn evidence(self) -> TextEntryEvidence {
+        match self {
+            Self::SecureInput | Self::SecureField => TextEntryEvidence::Protected,
+            _ => TextEntryEvidence::Unavailable,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub struct Foreground<T> {
+    pub pid: i32,
+    pub application: String,
+    pub window_id: u32,
+    pub window: T,
+}
+
+pub fn merge_focus<T: PartialEq>(
+    before: Foreground<T>,
+    system: Result<Option<T>, ProtectedEntryReason>,
+    app: Result<Option<T>, ProtectedEntryReason>,
+    after: Foreground<T>,
+) -> TextEntryEvidence {
+    use TextEntryEvidence::*;
+    if before != after
+        || before.pid <= 0
+        || before.window_id == 0
+        || before.application.trim().is_empty()
+    {
+        return Unavailable;
+    }
+    match (system, app) {
+        (Err(reason), _) | (_, Err(reason)) => reason.evidence(),
+        (Ok(Some(a)), Ok(Some(b))) if a == b => Clear,
+        (Ok(None), Ok(None)) => UnknownFocus {
+            application: before.application,
+            window_id: before.window_id.to_string(),
+        },
+        _ => Unavailable,
+    }
 }
 
 pub fn ax_attribute<T>(status: i32, value: Option<T>) -> Result<Option<T>, ProtectedEntryReason> {
     const ATTRIBUTE_UNSUPPORTED: i32 = -25205;
     const NO_VALUE: i32 = -25212;
-    match status {
-        0 if value.is_some() => Ok(value),
-        ATTRIBUTE_UNSUPPORTED | NO_VALUE => Ok(None),
-        _ => Err(ProtectedEntryReason::UnknownFocus),
+    match (status, value) {
+        (0, Some(value)) => Ok(Some(value)),
+        (NO_VALUE, None) => Ok(None),
+        (ATTRIBUTE_UNSUPPORTED, None) => Err(ProtectedEntryReason::Unsupported),
+        _ => Err(ProtectedEntryReason::QueryFailed),
     }
 }
 
-pub fn evaluate_protected_entry(
+// On macOS 27, AXFocusedApplication can return the app with NoValue
+// when the app has no focused control.
+pub fn ax_focused_application<T>(status: i32, value: Option<T>) -> Result<T, ProtectedEntryReason> {
+    const NO_VALUE: i32 = -25212;
+    match (status, value) {
+        (0 | NO_VALUE, Some(value)) => Ok(value),
+        _ => Err(ProtectedEntryReason::QueryFailed),
+    }
+}
+
+pub fn check_trust(
     secure_input_enabled: bool,
     ax_trusted: bool,
-    focused_role: Option<&str>,
-    focused_subrole: Result<Option<&str>, ProtectedEntryReason>,
 ) -> Result<(), ProtectedEntryReason> {
     use ProtectedEntryReason::*;
     if secure_input_enabled {
@@ -29,14 +99,27 @@ pub fn evaluate_protected_entry(
     if !ax_trusted {
         return Err(Untrusted);
     }
+    Ok(())
+}
+
+pub fn check_roles(
+    focused_role: Option<&str>,
+    focused_subrole: Result<Option<&str>, ProtectedEntryReason>,
+) -> Result<(), ProtectedEntryReason> {
+    use ProtectedEntryReason::*;
     if focused_role == Some("AXSecureTextField") || focused_subrole == Ok(Some("AXSecureTextField"))
     {
         return Err(SecureField);
     }
-    if focused_role.is_none_or(str::is_empty) || focused_subrole? == Some("") {
-        return Err(UnknownFocus);
+    if focused_role.is_none_or(|role| role.trim().is_empty()) {
+        return Err(QueryFailed);
     }
-    Ok(())
+    // AXSubrole alone is optional, including when a control doesn't implement it.
+    match focused_subrole {
+        Err(Unsupported) | Ok(None) => Ok(()),
+        Ok(Some(role)) if !role.trim().is_empty() => Ok(()),
+        _ => Err(QueryFailed),
+    }
 }
 
 pub fn is_protected_key_down(key: &str, cmd_held: bool) -> bool {
@@ -47,6 +130,74 @@ pub fn is_protected_key_down(key: &str, cmd_held: bool) -> bool {
     match (chars.next(), chars.next()) {
         (Some(ch), None) => ch != '\0' && !ch.is_control(),
         _ => key.eq_ignore_ascii_case("space"),
+    }
+}
+
+pub fn require_clear(evidence: TextEntryEvidence) -> Result<(), DesktopError> {
+    let allowed = REVIEWED_FOCUS
+        .try_with(|focus| {
+            let mut original = focus.borrow_mut();
+            if matches!(evidence, TextEntryEvidence::UnknownFocus { .. })
+                && original.as_ref() == Some(&evidence)
+            {
+                return true;
+            }
+            // Even a subsequent return to the same window needs fresh assent.
+            *original = None;
+            false
+        })
+        .unwrap_or(evidence == TextEntryEvidence::Clear);
+    if allowed {
+        return Ok(());
+    }
+    let reason = match evidence {
+        TextEntryEvidence::Clear => "FocusChanged",
+        TextEntryEvidence::Protected => "Protected",
+        TextEntryEvidence::UnknownFocus { .. } => "UnknownFocus",
+        TextEntryEvidence::Unavailable => "Unavailable",
+    };
+    Err(DesktopError::Unavailable(format!(
+        "Text entry blocked ({reason})"
+    )))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn type_text<F: Future<Output = Result<TextEntryEvidence, DesktopError>>>(
+    text: &str,
+    mut probe: impl FnMut() -> F,
+    mut post: impl FnMut(char) -> Result<(), DesktopError>,
+) -> Result<(), DesktopError> {
+    for ch in text.chars() {
+        require_clear(probe().await?)?;
+        post(ch)?;
+    }
+    Ok(())
+}
+
+pub(super) fn is_command(lower: &str) -> bool {
+    matches!(lower, "cmd" | "command" | "meta" | "super" | "win")
+}
+
+pub async fn before_key_down(
+    key: &str,
+    held: &[String],
+    token: &CancellationToken,
+    interrupted: &CancellationToken,
+    probe: impl FnOnce() -> TextEntryEvidence + Send + 'static,
+) -> Result<(), DesktopError> {
+    let command = held.iter().any(|key| is_command(&key.to_ascii_lowercase()));
+    if !is_protected_key_down(key, command) {
+        return Ok(());
+    }
+    // Only the AX query may outlive cancellation. Check reviewed focus
+    // on the applying task, where the task-local authorization lives.
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(DesktopError::Cancelled),
+        _ = interrupted.cancelled() => Err(DesktopError::Cancelled),
+        evidence = tokio::task::spawn_blocking(probe) => {
+            require_clear(evidence.map_err(|e| DesktopError::Backend(e.to_string()))?)
+        }
     }
 }
 
@@ -135,5 +286,26 @@ pub fn is_protected_input_active() -> bool {
                 .attribute(key)
                 .is_some_and(|value| CFEqual(value.0, secure.0) != 0)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ProtectedEntryReason::QueryFailed;
+
+    #[test]
+    fn only_focused_application_accepts_no_value_with_an_element() {
+        for status in [0, -25212] {
+            assert_eq!(ax_focused_application(status, Some(7)), Ok(7));
+            assert_eq!(
+                ax_focused_application::<i32>(status, None),
+                Err(QueryFailed)
+            );
+        }
+        for status in [-25205, -25204, -25211] {
+            assert_eq!(ax_focused_application(status, Some(7)), Err(QueryFailed));
+        }
+        assert_eq!(ax_attribute(-25212, Some(7)), Err(QueryFailed));
     }
 }

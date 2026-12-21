@@ -7,6 +7,111 @@ use std::{
 use wayland_client::Connection;
 
 #[test]
+fn kwin_fractional_output_starts_at_4608() {
+    use crate::desktop::{kwin::LogicalOutput, wayland::overlay_monitors};
+
+    let outputs = [
+        LogicalOutput {
+            name: "DP-1".into(),
+            logical: Rect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 1600,
+            },
+            native: (3840, 1600),
+            scale: 1.0,
+        },
+        LogicalOutput {
+            name: "DP-2".into(),
+            logical: Rect {
+                x: 3840,
+                y: 0,
+                width: 1200,
+                height: 2133,
+            },
+            native: (1440, 2560),
+            // The rotated monitor's two integer logical axes imply 1.20009376...
+            scale: (1440. / 1200. + 2560. / 2133.) * 0.5,
+        },
+    ];
+    let monitors = overlay_monitors(&outputs).unwrap();
+    assert_eq!(monitors[1].bounds.x, 4608);
+    // At 1x the first display ends before the 1.2x grid's next origin.
+    assert!(!monitors.iter().any(|m| m.bounds.contains(4607, 0)));
+    let mut adjoining = outputs;
+    adjoining[0].native = (4608, 1920);
+    adjoining[0].scale = 1.2;
+    let monitors = overlay_monitors(&adjoining).unwrap();
+    assert!(monitors[0].bounds.contains(4607, 0));
+    assert!(monitors[1].bounds.contains(4608, 0));
+    assert_eq!(monitors[1].bounds.width, 1440);
+    assert_eq!(monitors[1].bounds.height, 2560);
+}
+
+#[test]
+fn signed_staggered_outputs_keep_native_edges_and_real_gaps() {
+    use crate::desktop::{CoordinateMapper, kwin::LogicalOutput, wayland::overlay_monitors};
+
+    let output = |name: &str, x, y| LogicalOutput {
+        name: name.into(),
+        logical: Rect {
+            x,
+            y,
+            width: 1371,
+            height: 771,
+        },
+        native: (1920, 1080),
+        scale: 1.4,
+    };
+    let outputs = [
+        output("above", 0, -771),
+        output("right", 1371, 0),
+        output("left", -1371, -20),
+        output("center", 0, 0),
+        output("below", 0, 772),
+        LogicalOutput {
+            name: "far".into(),
+            logical: Rect {
+                x: 2752,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            native: (800, 600),
+            scale: 1.0,
+        },
+    ];
+    let map = CoordinateMapper::new(overlay_monitors(&outputs).unwrap()).unwrap();
+    let bounds = |id| map.bounds(Some(id)).unwrap();
+    assert_eq!((bounds("left").x, bounds("left").y), (-1920, -28));
+    assert_eq!(bounds("above").y, -1080);
+    assert_eq!(bounds("center").x, 0);
+    assert_eq!(bounds("right").x, 1920);
+    assert_eq!(bounds("far").width, 800);
+    let at = |x, y| map.to_logical(None, map.to_normalized(None, x, y).unwrap());
+    for (x, y, id) in [
+        (-1, 0, "left"),
+        (0, -1, "above"),
+        (0, 0, "center"),
+        (1919, 0, "center"),
+        (1920, 0, "right"),
+        (3839, 0, "right"),
+    ] {
+        let point = at(x, y).unwrap();
+        assert_eq!(point.monitor_id, id);
+        assert_eq!(
+            map.to_physical(None, map.from_logical(None, &point).unwrap())
+                .unwrap(),
+            (x, y)
+        );
+    }
+    assert!(at(0, 1080).is_err());
+    assert!(at(3840, 0).is_err());
+    assert!(at(-1, 1079).is_err());
+}
+
+#[test]
 fn missing_layer_shell_reports_the_compositor_limitation() {
     let (client, mut server) = UnixStream::pair().unwrap();
     server
@@ -213,6 +318,66 @@ fn pointer_routes_only_local_controls_and_scales_each_surface() {
 }
 
 #[test]
+fn kwin_motion_changes_origin_at_sync_and_release_reuses_the_last_sample() {
+    use display::State;
+    use wayland_client::{Dispatch, Proxy, protocol::wl_callback};
+
+    let (client, _server) = UnixStream::pair().unwrap();
+    let conn = Connection::from_socket(client).unwrap();
+    let queue = conn.new_event_queue::<State>();
+    let qh = queue.handle();
+    let id = conn.display().id();
+    let mut state = State::default();
+    let initial = Rect {
+        x: 542,
+        y: 18,
+        width: 195,
+        height: 44,
+    };
+    let moved = Rect {
+        x: 572,
+        y: 58,
+        ..initial
+    };
+    let next = Rect {
+        x: 602,
+        y: 98,
+        ..initial
+    };
+    state.pointer.enter(id.clone(), (61., 22.));
+    state.pointer.button(true);
+    state.pointer.motion((91., 62.));
+    state.pointer.before_move(initial);
+    state.pointer.pending.clear();
+    let sync = |state: &mut State, bounds| {
+        let data = (id.clone(), bounds);
+        State::event(
+            state,
+            &conn.display().sync(&qh, data.clone()),
+            wl_callback::Event::Done { callback_data: 0 },
+            &data,
+            &conn,
+            &qh,
+        );
+    };
+    state.pointer.motion((98., 65.));
+    sync(&mut state, moved);
+    state.pointer.motion((91., 62.));
+    state.pointer.before_move(moved);
+    sync(&mut state, next);
+    state.pointer.button(false);
+    state.pointer.motion((61., 22.));
+    let origins: Vec<_> = state
+        .pointer
+        .pending
+        .iter()
+        .map(|(_, p, _)| p.pixels)
+        .collect();
+    assert_eq!(origins, [Some(initial), Some(moved), Some(moved), None]);
+    assert!(state.pointer.held_surface().is_none());
+}
+
+#[test]
 fn full_pill_mask_and_half_open_edges_survive_fractional_scaling() {
     use pointer::{Action, translate};
     let host = Rect {
@@ -253,9 +418,20 @@ fn full_pill_mask_and_half_open_edges_survive_fractional_scaling() {
     let event = |x, y, action| translate(Role::Pill, bounds, dest, input, (x, y), action);
     assert!(matches!(
         event(20., 10., Action::Press),
-        Some(UiInput::PillClick(30, 15))
+        Some(UiInput::PillPress(-1109, -17))
     ));
-    assert!(event(20., 10., Action::Release).is_none());
+    for action in [Action::Motion, Action::Drag] {
+        assert!(matches!(
+            event(240., -2., action),
+            Some(UiInput::Motion(-779, -35))
+        ));
+    }
+    assert!(matches!(
+        event(240., -2., Action::Release),
+        Some(UiInput::Release(-779, -35))
+    ));
+    assert!(matches!(event(0., 0., Action::Leave), Some(UiInput::Leave)));
+    assert!(event(20., 10., Action::Scroll(1)).is_none());
     assert!(event(0., 0., Action::Press).is_none());
     assert!(event(238., 22., Action::Press).is_none());
     assert!(event(20., 44., Action::Press).is_none());

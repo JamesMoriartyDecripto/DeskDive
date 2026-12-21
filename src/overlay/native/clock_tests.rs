@@ -15,10 +15,15 @@ struct Display {
     canvases: usize,
     region: Option<Rect>,
     inputs: Vec<UiInput>,
+    scroll_hit: Option<(u64, Rect)>,
     panel: bool,
     panel_dirty: Vec<bool>,
 }
 impl Surfaces for Display {
+    fn review_scroll_hit(&mut self, hit: Option<(u64, Rect)>) {
+        self.scroll_hit = hit;
+    }
+
     fn poll_interval(&self) -> Option<Duration> {
         self.poll
     }
@@ -488,6 +493,160 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
         }
     }
     drop(overlay);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trusted_scroll_expires_with_the_displayed_review_and_never_moves_decisions() {
+    let mut h = hud(PillState::Running);
+    let mut events = h.events.stream();
+    let prompt = ReviewPrompt {
+        review_id: 12,
+        presentation_id: 31,
+        deadline: Instant::now() + Duration::from_secs(2),
+        details: Arc::new(ReviewDetails {
+            action: ReviewAction::Move,
+            target: None,
+            application: None,
+            display: None,
+            effect: Some("Check the destination. ".repeat(160)),
+        }),
+    };
+    let mut scene = h.scene.clone().unwrap();
+    scene.pill = PillState::Reviewing(prompt.clone());
+    let context = HudContext {
+        presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+            prompt,
+            preview: None,
+        }),
+        ..Default::default()
+    };
+    h.present_context(scene.clone(), Some(context)).unwrap();
+    let (id, hit) = h.windows.scroll_hit.unwrap();
+    let layout = h.layout.as_ref().unwrap();
+    let controls = layout.interactive(&scene.pill);
+    assert_eq!(id, 31);
+    for r in [layout.stop, layout.confirm, layout.cancel]
+        .into_iter()
+        .flatten()
+    {
+        assert!(layout::intersection(hit, r).is_none());
+    }
+    let offset = |h: &Hud<Display>| h.layout.as_ref().unwrap().card.as_ref().unwrap().scroll;
+    h.windows.inputs = vec![UiInput::CardScroll(0), UiInput::CardScroll(1)];
+    h.poll().unwrap();
+    assert_eq!(offset(&h), 20);
+    assert!(controls == h.layout.as_ref().unwrap().interactive(&scene.pill));
+    assert!(events.next().now_or_never().is_none());
+    advance(Duration::from_secs(2)).await;
+    h.windows.inputs.push(UiInput::CardScroll(2));
+    h.poll().unwrap();
+    assert_eq!(h.windows.scroll_hit, None);
+    assert_eq!(offset(&h), 20);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelClicked(12)
+    );
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn identical_replacement_rejects_the_previous_down_without_losing_stop() {
+    let mut h = hud(PillState::Ready);
+    h.request(Command::Style(HudStyle::Pill)).unwrap();
+    let mut actions = h.shared.actions.stream();
+    let mut events = h.events.stream();
+    let captured = Instant::now();
+    let face = h.layout.as_ref().unwrap();
+    let (x, y) = (face.bounds.x + 44, face.bounds.y + 22);
+    let stop = face.stop.unwrap();
+    advance(Duration::from_millis(1)).await;
+    h.present_context(
+        h.scene.clone().unwrap(),
+        Some(HudContext {
+            generation_id: 1,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    h.windows.inputs = vec![
+        UiInput::Click(44, 22, InputSource::Physical, captured),
+        UiInput::Press(x, y),
+        UiInput::Release(-750, 500),
+        UiInput::Click(stop.x + 5, stop.y + 5, InputSource::Physical, captured),
+    ];
+    h.poll().unwrap();
+    assert!(actions.next().now_or_never().is_none());
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaced_or_unfocused_pill_drops_queued_hits_but_stop_survives() {
+    let mut h = hud(PillState::Ready);
+    h.request(Command::Style(HudStyle::Pill)).unwrap();
+    let mut actions = h.shared.actions.stream();
+    let mut events = h.events.stream();
+    let layout = h.layout.as_ref().unwrap();
+    let (x, y) = (layout.bounds.x + 44, layout.bounds.y + 22);
+    let stop = layout.stop.unwrap();
+    for cancel in [UiInput::FocusLost, UiInput::Redraw] {
+        h.windows.inputs = vec![
+            UiInput::Press(x, y),
+            UiInput::Motion(-750, 500),
+            cancel,
+            UiInput::Release(-750, 500),
+            UiInput::Click(44, 22, InputSource::Physical, Instant::now()),
+            UiInput::Press(x, y),
+            UiInput::Release(-750, 500),
+        ];
+        h.poll().unwrap();
+        assert!(actions.next().now_or_never().is_none());
+        assert!(!h.windows.panel);
+    }
+    h.shared.minimum_generation.store(1, Ordering::Release);
+    h.windows.inputs.push(UiInput::PillClick(44, 22));
+    h.poll().unwrap();
+    assert!(!h.windows.panel);
+    h.windows
+        .inputs
+        .push(UiInput::PillClick(stop.x + 5, stop.y + 5));
+    h.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn clearing_speech_after_a_drag_keeps_the_docked_stop_in_place() {
+    let mut h = hud(PillState::Listening);
+    h.request(Command::Style(HudStyle::Pill)).unwrap();
+    let partial = |h: &mut Hud<Display>, seq, text: &str| {
+        h.shared.feedback.lock().unwrap().push(HudCue {
+            generation_id: 0,
+            seq,
+            at: Instant::now(),
+            kind: HudCueKind::Partial(text.into()),
+        });
+        h.poll().unwrap();
+    };
+    partial(&mut h, 1, "open the calendar");
+    advance(SPEECH_EXPANSION).await;
+    h.poll().unwrap();
+    let b = h.layout.as_ref().unwrap().bounds;
+    assert_eq!(b.width, 448);
+    h.windows.inputs = vec![
+        UiInput::Press(b.x + 44, b.y + 22),
+        UiInput::Release(-760, 500),
+    ];
+    h.poll().unwrap();
+    let docked = h.displayed.unwrap().stop.unwrap().1;
+    partial(&mut h, 2, "");
+    assert_eq!(h.displayed.unwrap().stop.unwrap().1, docked);
 }
 
 #[tokio::test(start_paused = true)]

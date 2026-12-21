@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64 0.23.1",
  "bitflags",
@@ -626,6 +626,7 @@ dependencies = [
  "csv",
  "foreign-types",
  "futures",
+ "hyper-util",
  "image",
  "libc",
  "ratatui",

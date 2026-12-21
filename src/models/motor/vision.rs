@@ -79,6 +79,7 @@ impl Http {
         if let Some(route) = billing.route() {
             self.vision_max_edge = route.vision_max_edge;
         }
+        self.transport = self.transport.with_http_headers(&billing);
         self.billing = billing;
         self
     }

@@ -1,6 +1,6 @@
 # Architecture and Extension Guide
 
-DeskDive `v0.4.0` organizes the codebase into clear, decoupled layers so new models, desktop environments, and agent integrations plug into existing interfaces instead of patching across unrelated modules.
+DeskDive `v0.4.2` organizes the codebase into clear, decoupled layers so new models, desktop environments, and agent integrations plug into existing interfaces instead of patching across unrelated modules.
 
 ## System overview
 
@@ -44,20 +44,20 @@ flowchart TB
 
 In `v0.3`, a single interactive loop mixed display calls, model turns, overlays, and terminal output. Adding Wayland, Windows HiDPI, macOS `ScreenCaptureKit`, a resident daemon, and a terminal console onto that loop would have tightly coupled platform fixes across unrelated files.
 
-`v0.4.0` separates responsibilities into explicit contracts:
+`v0.4.2` separates responsibilities into explicit contracts:
 
 1. **Entry points (`src/cli/`, `src/tui/`, `src/mcp.rs`, `src/connect/`, `src/overlay/`, `src/tray/`)**
    All user-facing surfaces talk to the same daemon IPC or direct control interfaces. The TUI never duplicates safety logic, and `deskdive connect` edits only DeskDive's own MCP entry inside supported host configurations.
 2. **Resident daemon and local IPC (`src/daemon/`, `src/host/`)**
-   A single background process owns active desktop sessions under an exclusive lock (`DesktopClaim`). Local IPC runs over a `0700` Unix domain socket (falling back cleanly to `$XDG_RUNTIME_DIR` or `/tmp/deskdive-<uid>-<hash>` when `$HOME` exceeds `SUN_LEN`) or a current-SID-restricted Windows Named Pipe. Local ACP agent jobs (`src/daemon/acp.rs`, `src/daemon/uplink.rs`) run through this same layer so permission prompts reach the native desktop card.
+   A single background process owns active desktop sessions under an exclusive lock (`DesktopClaim`). Local IPC runs over a `0700` Unix domain socket (falling back cleanly to `$XDG_RUNTIME_DIR` or `/tmp/deskdive-<uid>-<hash>` when `$HOME` exceeds `SUN_LEN`) or a current-SID-restricted Windows Named Pipe. Attached callers negotiate optional `desktop_act` submission options (`post_action`, `return_observation`) while keeping unknown older peers rejected and preserving grants across disconnects. Local ACP agent jobs (`src/daemon/acp.rs`, `src/daemon/uplink.rs`) run through this same layer so approval prompts reach the native desktop card.
 3. **Single-writer control and safety gate (`src/control/`)**
-   `Owner`, `Authority`, `Gate`, and `Motion` enforce execution modes (`standard`, `confirm_all`, `dry_run`), physical input takeover pause, instant stop, repeat guards, and the `Calm` `300 ms` pre-click guard. External MCP calls and synthetic inputs cannot approve `Confirm` or ACP permission cards.
+   `Owner`, `Authority`, `Gate`, and `Motion` enforce execution modes (`standard`, `step_confirm`, `dry_run`, `guide`), input provenance (`Physical`, `Synthetic`, `ExternalInjected`), instant stop, repeat guards, review-time pause causes, Hold-F8 conversational pointing (derived view only, zero mutation of clean source frames), and the `Calm` `300 ms` pre-click guard. External MCP calls and synthetic inputs cannot approve `Confirm` or ACP approval cards; external injected input can interrupt only when explicitly opted in.
 4. **Five-role inference router (`src/models/`, `src/config/`)**
-   `Catalog` resolves provider definitions and role bindings from `deskdive.toml` (`version = 1`) into a unified `RoutePlan` across bounded HTTP and realtime WebSocket exchanges (`src/models/exchange/`). Generic endpoints never silently substitute stale default model IDs.
+   `Catalog` resolves provider definitions and role bindings from `deskdive.toml` (`version = 1`) into a unified `RoutePlan` across bounded HTTP and realtime WebSocket exchanges (`src/models/exchange/`). Public HTTP headers travel on HTTP model and transcription requests only (never on proxy handshakes or WebSocket upgrades), transcription language hints stay scoped to Speech requests, and generic endpoints never silently substitute stale default model IDs.
 5. **Four unified desktop backends (`src/desktop/`)**
-   `driver.rs` defines the shared capture, input, monitor, and window contract implemented by `x11/`, `wayland.rs` + `kwin.rs`, `macos/`, and `win32/`. Each backend reports supported capabilities explicitly; when a native Wayland compositor cannot verify physical input origin, confirmation cards return `Unavailable`.
+   `driver.rs` defines the shared capture, input, monitor, and window contract implemented by `x11/`, `wayland.rs` + `kwin.rs`, `macos/`, and `win32/`. Clean source observations stay isolated from operator recordings (`src/recording/`), Still Export (`src/screenshots.rs`), and optional Windows passive-annotation sharing (trusted HUD layers always remain excluded). Still Export is off by default. Setting `[screenshots] dir` enables the Brain’s `save_screenshot` tool in `standard` and `step_confirm` for one clean frame per turn. Each save shows a local notice and requires individual approval in `step_confirm`. Each backend reports supported capabilities explicitly; native Wayland remains capture-only without physical input actuation or trusted confirmation cards.
 6. **Private state and telemetry (`src/config/memory.rs`, `src/telemetry/`)**
-   Secrets stay in the environment or owner-only credential store (`0600`), memory rejects secret-like lines and scopes symlink checks to DeskDive's own config/memory boundaries, and token/latency ledgers power `deskdive usage` and `deskdive history`.
+   Secrets stay in the environment or owner-only credential store (`0600`), standalone `run --dev` diagnostics write redacted metadata to `stderr` only, memory rejects secret-like lines and saved still paths/bytes, and token/latency ledgers power `deskdive usage` and `deskdive history`.
 
 ## Where to extend DeskDive
 
@@ -73,7 +73,7 @@ In `v0.3`, a single interactive loop mixed display calls, model turns, overlays,
 | Adjust safety gate, takeover, or pacing rules | `src/control/owner.rs`, `src/control/gate.rs`, `src/control/motion.rs` |
 | Add a CLI subcommand or TUI view | `src/cli/`, `src/tui/` |
 | Add or adjust a coding agent host in `connect` | `src/connect/mod.rs` |
-| Update 6-locale UI copy | `src/i18n/catalog.rs` |
+| Update 8-locale UI copy | `src/i18n/catalog.rs` |
 
 ## Post-v0.4.0 maintenance notes
 

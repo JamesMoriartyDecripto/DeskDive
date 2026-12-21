@@ -567,3 +567,340 @@ async fn brain_can_cancel_block_using_starting_observation_after_step_one() {
     .await
     .unwrap();
 }
+
+mod still {
+    use super::*;
+    use deskdive::{
+        i18n::MsgKey,
+        overlay::{
+            FakeOverlay, HudContext, NoopOverlay, Overlay, OverlayError, OverlayEvent, PillState,
+            PresentationSlot, ReviewAction, Scene,
+        },
+    };
+    use futures::channel::mpsc::UnboundedSender;
+    use std::{path::Path, time::Duration};
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn provision(mode: ExecutionMode, dir: &Path) -> ControlConfig {
+        let mut cfg = config();
+        cfg.execution_mode = mode;
+        cfg.screenshots.dir = Some(dir.canonicalize().unwrap());
+        cfg
+    }
+
+    async fn until(ready: impl Fn() -> bool) {
+        timeout(TIMEOUT, async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn request(io: &Harness, h: &ControlHandle) -> (UnboundedSender<BrainEvent>, Envelope) {
+        h.command("describe this window".into()).await.unwrap();
+        until(|| io.brain_inputs.lock().unwrap().len() == 2).await;
+        let brain = io.brains.lock().unwrap()[0].1.clone();
+        let mut envelope = envelope(&h.status().await.unwrap());
+        envelope.command_id = "save".into();
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: envelope.clone(),
+                update: Update::StillExport,
+            })
+            .unwrap();
+        (brain, envelope)
+    }
+
+    async fn receipt(io: &Harness) -> ResultMsg {
+        until(|| io.brain_inputs.lock().unwrap().len() >= 3).await;
+        let inputs = io.brain_inputs.lock().unwrap();
+        let [BrainInput::ToolResult { command_id, result }] = &inputs[2..] else {
+            panic!("expected only the correlated tool result, without a frame");
+        };
+        assert_eq!(command_id, "save");
+        result.clone()
+    }
+
+    async fn review(io: &Harness) -> u64 {
+        until(|| {
+            io.scenes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|scene| matches!(scene.pill, PillState::Reviewing(_)))
+        })
+        .await;
+        let prompt = io.last_review();
+        assert_eq!(prompt.details.action, ReviewAction::StillExport);
+        prompt.review_id
+    }
+
+    // Keep the initial prompt and the frame to save distinguishable.
+    async fn queue_frames(io: &Harness) -> Arc<image::RgbaImage> {
+        let samples = Harness::default();
+        let prompt = samples.observe(Default::default()).await.unwrap();
+        samples.pixel.store(120, Ordering::Relaxed);
+        let original = samples.observe(Default::default()).await.unwrap();
+        io.observations
+            .lock()
+            .unwrap()
+            .extend([prompt, original.clone()]);
+        original.frame
+    }
+
+    fn only_png(dir: &Path) -> image::RgbaImage {
+        let mut files = dir.read_dir().unwrap();
+        let file = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        assert_eq!(file.extension().unwrap(), "png");
+        image::open(file).unwrap().to_rgba8()
+    }
+
+    #[tokio::test]
+    async fn step_confirm_saves_only_the_original_reviewed_raster() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(Harness::default());
+        let h = io
+            .start_with_config(provision(ExecutionMode::StepConfirm, dir.path()))
+            .await;
+        let original = queue_frames(&io).await;
+        // All rechecks differ within the gate's per-channel rounding tolerance.
+        io.pixel.store(122, Ordering::Relaxed);
+        request(&io, &h).await;
+        let id = review(&io).await;
+        let reviewed = h.status().await.unwrap().observation_id.unwrap();
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        io.confirm(id);
+        assert_eq!(
+            receipt(&io).await,
+            ResultMsg::StillExported {
+                observation_id: reviewed
+            }
+        );
+        assert!(h.status().await.unwrap().observation_id.unwrap() > reviewed);
+        assert_eq!(only_png(dir.path()), *original);
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn withdrawal_during_review_refresh_prevents_save_and_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(Harness::default());
+        let h = io
+            .start_with_config(provision(ExecutionMode::StepConfirm, dir.path()))
+            .await;
+        let (brain, envelope) = request(&io, &h).await;
+        let id = review(&io).await;
+        let mut outcomes = h.review_outcomes();
+        io.stall_capture.store(true, Ordering::Relaxed);
+        io.confirm(id);
+        until(|| io.trace.lock().unwrap().contains(&"capturing")).await;
+        brain
+            .unbounded_send(BrainEvent::ToolWithdrawn {
+                command_id: envelope.command_id,
+                turn_id: 1,
+            })
+            .unwrap();
+        io.stall_capture.store(false, Ordering::Relaxed);
+        io.resume_capture.notify_one();
+        let (attempt, result) = timeout(TIMEOUT, outcomes.recv()).await.unwrap().unwrap();
+        assert_eq!(attempt, id);
+        assert!(matches!(result, Ok(ResultMsg::Failed(_))));
+        assert_eq!(
+            h.status().await.unwrap().pause_cause,
+            Some(PauseCause::Review(ReviewRejection::Withdrawn))
+        );
+        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn guide_dry_run_no_dir_hidden_and_headless_only_capture_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let visible = Arc::new(FakeOverlay::new());
+        let hidden = Arc::new(FakeOverlay::new());
+        hidden.hide_for_capture().await.unwrap();
+        let standard = provision(ExecutionMode::Standard, dir.path());
+        for (cfg, overlay) in [
+            (config(), visible.clone() as Arc<dyn Overlay>),
+            (provision(ExecutionMode::Guide, dir.path()), visible.clone()),
+            (provision(ExecutionMode::DryRun, dir.path()), visible),
+            (standard.clone(), hidden),
+            (standard, Arc::new(NoopOverlay::new())),
+        ] {
+            let io = Arc::new(Harness::default());
+            let h = io.start_with_overlay(cfg, overlay).await;
+            request(&io, &h).await;
+            assert_eq!(
+                receipt(&io).await,
+                ResultMsg::Failed("Still export unavailable".into())
+            );
+            assert_eq!(io.captures.load(Ordering::Relaxed), 1, "prompt only");
+            assert!(io.applied.lock().unwrap().is_empty());
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn provisioned_brain_does_not_grant_still_export_to_submissions_or_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(Harness::default());
+        let mut cfg = provision(ExecutionMode::Standard, dir.path());
+        cfg.action_block_enabled = true;
+        let h = io.start_with_config(cfg).await;
+        h.command("describe this window".into()).await.unwrap();
+        let before = h.status().await.unwrap();
+        assert!(matches!(
+            h.submit(envelope(&before), Update::StillExport).await,
+            Err(ControlError::InvalidRequest(_))
+        ));
+        for name in ["save_screenshot", "still_export"] {
+            let alias = Update::SemanticAction {
+                intent: name.into(),
+                target: "screen".into(),
+                expected_effect: "saved".into(),
+            };
+            assert!(matches!(
+                h.submit_with_owner(GrantOwner::Mcp, envelope(&before), alias)
+                    .await,
+                Err(ControlError::InvalidRequest(_))
+            ));
+            let steps = serde_json::json!([{"type_text":{"text":"first"}}, {(name):{}}]);
+            assert!(serde_json::from_value::<ActionBlock>(steps).is_err());
+            assert!(ActionBlock::parse_terse(name, MotorMode::Direct).is_err());
+        }
+        assert_eq!(h.status().await.unwrap(), before);
+        assert_eq!(io.captures.load(Ordering::Relaxed), 1);
+        assert!(io.applied.lock().unwrap().is_empty());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    // Hold each HUD acknowledgement so the test can inspect the actual
+    // directory both before paint and at the instant success is reported.
+    struct NoticeHud {
+        surface: Arc<Harness>,
+        notices: mpsc::UnboundedSender<(MsgKey, oneshot::Sender<Result<(), OverlayError>>)>,
+    }
+
+    impl Overlay for NoticeHud {
+        fn presentation_slot(&self) -> &PresentationSlot {
+            self.surface.presentation_slot()
+        }
+        fn supports_confirmation(&self) -> bool {
+            self.surface.supports_confirmation()
+        }
+        fn present_hud(
+            &self,
+            scene: Scene,
+            context: HudContext,
+        ) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async move {
+                if let Some(key) = context.notice {
+                    let (ack, painted) = oneshot::channel();
+                    self.notices.send((key, ack)).unwrap();
+                    painted.await.unwrap()?;
+                }
+                self.surface.present_hud(scene, context).await
+            })
+        }
+        fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+            self.surface.present(scene)
+        }
+        fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
+            Overlay::events(self.surface.as_ref())
+        }
+        fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+            self.surface.hide_for_capture()
+        }
+        fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+            self.surface.restore_after_capture()
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_notice_must_be_painted_before_writing_and_success_follows_publication() {
+        for painted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let io = Arc::new(Harness::default());
+            let (notices, mut rx) = mpsc::unbounded_channel();
+            let hud = Arc::new(NoticeHud {
+                surface: io.clone(),
+                notices,
+            });
+            let h = io
+                .start_with_overlay(provision(ExecutionMode::Standard, dir.path()), hud)
+                .await;
+            let original = queue_frames(&io).await;
+            request(&io, &h).await;
+            let (notice, ack) = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
+            assert_eq!(notice, MsgKey::StillExportSaving);
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            io.pixel.store(240, Ordering::Relaxed);
+            ack.send(if painted {
+                Ok(())
+            } else {
+                Err(OverlayError::Unavailable(dir.path().display().to_string()))
+            })
+            .unwrap();
+            let (notice, ack) = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
+            let expected = if painted {
+                assert_eq!(notice, MsgKey::StillExportSaved);
+                assert_eq!(only_png(dir.path()), *original);
+                ResultMsg::StillExported { observation_id: 2 }
+            } else {
+                assert_eq!(notice, MsgKey::StillExportFailed);
+                ResultMsg::Failed("Still export unavailable".into())
+            };
+            ack.send(Ok(())).unwrap();
+            assert_eq!(receipt(&io).await, expected);
+            assert_eq!(dir.path().read_dir().unwrap().count(), usize::from(painted));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_on_the_starting_observation_stops_an_approved_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(Harness::default());
+        let (notices, mut rx) = mpsc::unbounded_channel();
+        let hud = Arc::new(NoticeHud {
+            surface: io.clone(),
+            notices,
+        });
+        let h = io
+            .start_with_overlay(provision(ExecutionMode::StepConfirm, dir.path()), hud)
+            .await;
+        let (brain, mut envelope) = request(&io, &h).await;
+        let mut outcomes = h.review_outcomes();
+        io.confirm(review(&io).await);
+        let (notice, ack) = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap();
+        assert_eq!(notice, MsgKey::StillExportSaving);
+        assert_ne!(
+            envelope.observation_id,
+            h.status().await.unwrap().observation_id
+        );
+        envelope.seq += 1;
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope,
+                update: Update::Cancelled("withdraw".into()),
+            })
+            .unwrap();
+        ack.send(Ok(())).unwrap();
+        timeout(TIMEOUT, async {
+            tokio::select! {
+                outcome = outcomes.recv() => assert!(outcome.unwrap().1.is_err()),
+                Some((notice, _)) = rx.recv() => panic!("unexpected notice after cancellation: {notice:?}"),
+            }
+        }).await.unwrap();
+        assert_eq!(h.status().await.unwrap().state, SessionState::Paused);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+    }
+}

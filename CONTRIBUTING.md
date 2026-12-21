@@ -56,7 +56,7 @@ We typically do not merge:
 
 Use [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) for installation questions, routing configs, and local model setups instead of opening an issue.
 
-Community expectations are in the [Code of Conduct](CODE_OF_CONDUCT.md).
+Community expectations are in the [Code of Conduct](CODE_OF_CONDUCT.md). Supported keyboard/contrast behaviors and known barriers are documented in the [Accessibility Statement](ACCESSIBILITY.md).
 
 ## Your first pull request
 

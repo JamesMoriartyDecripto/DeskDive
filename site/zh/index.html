@@ -42,10 +42,10 @@
         "name": "DeskDive",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.4.1",
+        "softwareVersion": "0.4.2",
         "license": "https://opensource.org/licenses/MIT",
         "url": "https://github.com/lymvista/DeskDive",
-        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.1",
+        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.2",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -80,7 +80,7 @@
 
   <main class="container">
     <section class="hero">
-      <span class="eyebrow">Release v0.4.1 · MIT OR Apache-2.0</span>
+      <span class="eyebrow">Release v0.4.2 · MIT OR Apache-2.0</span>
       <h1>~10–14 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案。</h1>
       <p class="lead">
         DeskDive 把屏幕采帧和语音指令接给你自己选的<strong>任意模型</strong>，同时把键鼠接管暂停、急停和高危点击确认严格留在本地机器上。
@@ -130,7 +130,7 @@
       <div class="install-grid">
         <article class="card">
           <div class="card-header">
-            <span class="card-title">发给 Claude Code / Codex / Cursor / OpenCode</span>
+            <span class="card-title">发给 Claude Code / Codex / Cursor / OpenCode / Antigravity</span>
             <button class="copy-btn" type="button" data-copy-target="zh-agent">复制</button>
           </div>
           <pre id="zh-agent">请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive：完成二进制安装后运行 deskdive doctor --json 检查环境，再用 deskdive mcp --print-config 把 deskdive stdio MCP 项写进宿主配置，不要改动现有任何模型供应商或环境变量。</pre>
@@ -169,39 +169,39 @@
           <thead>
             <tr>
               <th>对比项</th>
-              <th class="highlight-col">DeskDive (v0.4.1)</th>
+              <th class="highlight-col">DeskDive (v0.4.2)</th>
               <th>OpenAI Skydive</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td data-label="对比项"><strong>开源协议</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
+              <td data-label="DeskDive (v0.4.2)" class="highlight-col"><code>MIT OR Apache-2.0</code></td>
               <td data-label="OpenAI Skydive">闭源专有软件</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>模型接入</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col"><strong>支持任意模型</strong>（DeepSeek、Gemini 4 Live、Ollama、本地 Whisper、兼容 OpenAI 接口与本地 CUDA 模型）</td>
+              <td data-label="DeskDive (v0.4.2)" class="highlight-col"><strong>支持任意模型</strong>（DeepSeek、Gemini 4 Live、Ollama、本地 Whisper、兼容 OpenAI 接口与本地 CUDA 模型）</td>
               <td data-label="OpenAI Skydive">仅限 OpenAI 自家模型</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>操作系统</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">Linux（X11 和 Wayland）、Windows、macOS</td>
+              <td data-label="DeskDive (v0.4.2)" class="highlight-col">Linux（X11 和 Wayland）、Windows、macOS</td>
               <td data-label="OpenAI Skydive">macOS 与 Windows ChatGPT 桌面端（无 Linux）</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>成本与地区限制</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">~10–14 MB 免费单文件，自备密钥或本地显卡，无地区封锁</td>
+              <td data-label="DeskDive (v0.4.2)" class="highlight-col">~10–14 MB 免费单文件，自备密钥或本地显卡，无地区封锁</td>
               <td data-label="OpenAI Skydive">常规需 ChatGPT Pro（$100–$500/月）或 Business Premium（$125/月），受周额度限制且欧洲/英国/瑞士个人版不可用；Plus / Business Standard 限时每周 1 小时试用到 2027 年 1 月 2 日</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>MCP 与脚本自动化</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">原生 <code>deskdive mcp</code> stdio 服务 + <code>doctor --json</code> + <code>bench --json</code></td>
+              <td data-label="DeskDive (v0.4.2)" class="highlight-col">原生 <code>deskdive mcp</code> stdio 服务 + <code>doctor --json</code> + <code>bench --json</code></td>
               <td data-label="OpenAI Skydive">消费级桌面聊天窗口</td>
             </tr>
             <tr>
               <td data-label="对比项"><strong>急停与防误点</strong></td>
-              <td data-label="DeskDive (v0.4.1)" class="highlight-col">实体键鼠直接接管暂停、双击 Escape / Stop 急停、本地 Confirm 按钮防 MCP 绕过</td>
+              <td data-label="DeskDive (v0.4.2)" class="highlight-col">实体键鼠直接接管暂停、双击 Escape / Stop 急停、本地 Confirm 按钮防 MCP 绕过</td>
               <td data-label="OpenAI Skydive">由客户端内部托管</td>
             </tr>
           </tbody>
@@ -230,7 +230,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>DeskDive v0.4.1 · 采用 MIT OR Apache-2.0 双许可</span>
+      <span>DeskDive v0.4.2 · 采用 MIT OR Apache-2.0 双许可</span>
       <div class="footer-links">
         <a href="../">English</a>
         <a href="../openai-skydive-alternative/">对比 OpenAI Skydive</a>

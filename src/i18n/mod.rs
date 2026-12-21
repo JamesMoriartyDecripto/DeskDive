@@ -16,10 +16,11 @@ pub enum Locale {
     Es,
     PtBr,
     Ru,
+    De,
 }
 
 impl Locale {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::En,
         Self::ZhCn,
         Self::Ja,
@@ -27,6 +28,7 @@ impl Locale {
         Self::Es,
         Self::PtBr,
         Self::Ru,
+        Self::De,
     ];
 
     pub fn tag(self) -> &'static str {
@@ -38,6 +40,7 @@ impl Locale {
             Self::Es => "es",
             Self::PtBr => "pt-BR",
             Self::Ru => "ru",
+            Self::De => "de",
         }
     }
 
@@ -50,6 +53,7 @@ impl Locale {
             Self::Es => "Español",
             Self::PtBr => "Português (BR)",
             Self::Ru => "Русский",
+            Self::De => "Deutsch",
         }
     }
 
@@ -62,6 +66,7 @@ impl Locale {
             Self::Es => "Spanish",
             Self::PtBr => "Portuguese (BR)",
             Self::Ru => "Russian",
+            Self::De => "German",
         }
     }
 
@@ -75,6 +80,7 @@ impl Locale {
             "es" => Some(Self::Es),
             "pt" => Some(Self::PtBr),
             "ru" => Some(Self::Ru),
+            "de" => Some(Self::De),
             _ => None,
         }
     }
@@ -524,6 +530,31 @@ msg_keys! {
     CliLabelDetail,
     CliLabelYes,
     CliLabelNo,
+    // v0.4.2 Pause, review, pointing, sharing, still export, brain, remote desktop (24)
+    PausePhysicalInput,
+    PauseExternalInput,
+    PauseMonitorLost,
+    PauseNoProgress,
+    ReviewFocusChanged,
+    ReviewDisplayChanged,
+    ReviewTargetChanged,
+    ReviewEvidenceUnavailable,
+    ReviewExpired,
+    ReviewWithdrawn,
+    ReviewAuthorityLost,
+    ReviewEntryBlocked,
+    PointingActive,
+    ReviewUnknownFocus,
+    ShareAnnotationsActive,
+    ShareAnnotationsUnavailable,
+    ReviewStillExport,
+    StillExportSaving,
+    StillExportSaved,
+    StillExportFailed,
+    StillExportUnavailable,
+    BrainUnavailable,
+    DoctorCheckRemoteDesktop,
+    DoctorDetailDeviceTypes,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -584,8 +615,9 @@ mod tests {
     }
 
     #[test]
-    fn all_395_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(MsgKey::ALL.len(), 395);
+    fn all_419_keys_have_clean_translations_and_ascii_fallbacks() {
+        assert_eq!(Locale::ALL.len(), 8);
+        assert_eq!(MsgKey::ALL.len(), 419);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

@@ -16,7 +16,8 @@ use crate::{
     desktop::{CaptureRequest, DesktopError, Rect},
     host::{
         Assessment, Host, HostError, HostObservation, IpcHost, LocalHost, ObserveResult,
-        ObserveToken, Rejection, ReviewId, SubmissionOutcome,
+        ObserveToken, PostAction, Rejection, ReviewId, SubmissionOutcome, SubmitOptions,
+        SubmitReply,
     },
     overlay::OverlayShape,
     ui_copy::ERR_MCP_BLOCKED,
@@ -257,7 +258,11 @@ fn tools() -> Value {
                 "since_observation_id":{"type":"integer","minimum":0,"description":"Pass the latest observation ID from this connection to omit unchanged images."}
             }}},
         {"name":"desktop_act","description":"Submit one action or update with the observed envelope. Guide blocks desktop input. DryRun returns a plan. StepConfirm and destructive actions require local confirmation.","inputSchema":{
-            "type":"object","properties":{"envelope":envelope,"action":action,"update":update},"additionalProperties":false}},
+            "type":"object","properties":{
+                "envelope":envelope,"action":action,"update":update,
+                "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks and scrolls, client_managed skips optional verification. Local review and progress checks still apply."},
+                "return_observation":{"type":"boolean","default":false,"description":"Return a fresh JPEG after applying a point move, click or scroll. A missing image does not undo the action."}
+            },"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
         {"name":"session_status","description":"Read the current session state and revision counters.","inputSchema":empty},
@@ -272,6 +277,10 @@ struct Act {
     envelope: Option<Envelope>,
     action: Option<Action>,
     update: Option<Update>,
+    #[serde(default)]
+    post_action: PostAction,
+    #[serde(default)]
+    return_observation: bool,
 }
 
 #[derive(Deserialize)]
@@ -423,7 +432,7 @@ async fn call(
         }
         header
     };
-    let (header, update) = match name {
+    let (header, update, options) = match name {
         "desktop_observe" => {
             let request = capture_params(args)?;
             let capture = CaptureRequest {
@@ -443,7 +452,26 @@ async fn call(
                 .await
                 .map_err(host_error)?
             {
-                ObserveResult::Full(obs) => screenshot_encoded(header, obs, request, last).await,
+                ObserveResult::Full(mut obs) => {
+                    let id = obs.observation_id;
+                    let token = obs.take_observe_token();
+                    let monitor_id = token
+                        .as_ref()
+                        .and_then(|t| t.monitor_id.clone())
+                        .or(request.monitor_id);
+                    let (mut meta, image) = encode_observation(obs).await?;
+                    header.observation_id = Some(id);
+                    meta["monitor_id"] = json!(monitor_id);
+                    meta["max_size"] = json!(request.max_size);
+                    meta["roi"] = json!(request.roi);
+                    meta["envelope"] = json!(header);
+                    *last = Some(SentView {
+                        id,
+                        token,
+                        cropped: request.roi.is_some(),
+                    });
+                    Ok(image_result(meta, image))
+                }
                 ObserveResult::Unchanged { observation_id, .. } => {
                     let view = last
                         .as_mut()
@@ -459,6 +487,12 @@ async fn call(
         }
         "desktop_act" => {
             let act: Act = params(args)?;
+            if act.return_observation && last.as_ref().is_some_and(|view| view.cropped) {
+                return Err(error(
+                    -32602,
+                    "After a crop, omit return_observation and use desktop_observe with roi.",
+                ));
+            }
             let update = match (act.action, act.update) {
                 (Some(action), None) => Update::Ready(action),
                 (
@@ -471,7 +505,11 @@ async fn call(
                 ) => update,
                 _ => return Err(error(-32602, "Provide one action or semantic update")),
             };
-            (act.envelope.unwrap_or_else(implicit), update)
+            let options = SubmitOptions {
+                post_action: act.post_action,
+                return_observation: act.return_observation,
+            };
+            (act.envelope.unwrap_or_else(implicit), update, options)
         }
         _ => {
             let annotation: Annotate = params(args)?;
@@ -483,23 +521,29 @@ async fn call(
                     base_revision,
                     changes: annotation.shapes,
                 },
+                SubmitOptions::default(),
             )
         }
     };
-    let outcome = host
-        .submit(Some(GrantOwner::Mcp), header, update)
+    control::ControlValidation::update(&update).map_err(control_error)?;
+    let reply = host
+        .submit_with_options(Some(GrantOwner::Mcp), header, update, options)
         .await
         .map_err(host_error)?;
-    submission_result(outcome)
+    submission_result(reply, options.return_observation, last).await
 }
 
-fn submission_result(outcome: SubmissionOutcome) -> Result<Value, Value> {
-    let data = match outcome {
+async fn submission_result(
+    reply: SubmitReply,
+    return_observation: bool,
+    last: &mut Option<SentView>,
+) -> Result<Value, Value> {
+    let data = match reply.outcome {
         SubmissionOutcome::Applied {
             receipt,
             verification,
         } => {
-            let mut data = match verification {
+            let mut data = match &verification {
                 Assessment::NotRequested => json!({"status":"executed"}),
                 Assessment::Evidence(verdict) => {
                     json!({"status":"verified", "verdict":verdict, "elapsed_ms":receipt.execution_ms})
@@ -514,6 +558,27 @@ fn submission_result(outcome: SubmissionOutcome) -> Result<Value, Value> {
                 "grounding_ms":receipt.grounding_ms,
                 "execution_ms":receipt.execution_ms
             });
+            if return_observation {
+                if let Some(observation) = reply.observation {
+                    let id = observation.observation_id;
+                    if let Ok((meta, image)) = encode_observation(observation).await {
+                        *last = Some(SentView {
+                            id,
+                            token: None,
+                            cropped: false,
+                        });
+                        data["observation"] = meta;
+                        return Ok(image_result(data, image));
+                    }
+                }
+                // Losing the image cannot invalidate an applied receipt or verdict.
+                if verification == Assessment::NotRequested {
+                    data["status"] = json!("applied_unverified");
+                    data["verification"] = json!(verification);
+                }
+                data["observation_error"] = json!("Post-action observation unavailable");
+                data["retryable"] = json!(false);
+            }
             data
         }
         SubmissionOutcome::Planned(plan) => {
@@ -563,21 +628,10 @@ fn submission_result(outcome: SubmissionOutcome) -> Result<Value, Value> {
 struct SentView {
     id: u64,
     token: Option<ObserveToken>,
+    cropped: bool,
 }
 
-async fn screenshot_encoded(
-    mut header: Envelope,
-    mut observation: HostObservation,
-    request: Observe,
-    last: &mut Option<SentView>,
-) -> Result<Value, Value> {
-    let id = observation.observation_id;
-    let bounds = observation.bounds;
-    let token = observation.take_observe_token();
-    let monitor_id = token
-        .as_ref()
-        .and_then(|t| t.monitor_id.clone())
-        .or(request.monitor_id);
+async fn encode_observation(observation: HostObservation) -> Result<(Value, String), Value> {
     let image = observation.image;
     let ((width, height), data) = tokio::task::spawn_blocking(move || {
         let dimensions = ImageReader::with_format(std::io::Cursor::new(&image), ImageFormat::Jpeg)
@@ -587,29 +641,27 @@ async fn screenshot_encoded(
     .await
     .map_err(|_| error(-32603, "Image encoder unavailable"))?
     .map_err(|err| error(-32603, err.to_string()))?;
-    header.observation_id = Some(id);
-    *last = Some(SentView { id, token });
     let meta = json!({
-        "monitor_id": monitor_id,
-        "max_size": request.max_size,
-        "roi": request.roi,
-        "bounds": bounds,
+        "bounds": observation.bounds,
         "monitors": observation.monitors,
         "active_window": observation.active_window,
         "pointer": observation.pointer,
         "width": width,
         "height": height,
-        "observation_id": id,
-        "envelope": header,
+        "observation_id": observation.observation_id,
     });
+    Ok((meta, data))
+}
+
+fn image_result(meta: Value, data: String) -> Value {
     // Clients such as Codex CLI drop the sibling image if structuredContent is present.
-    Ok(json!({
+    json!({
         "content": [
             {"type": "text", "text": meta.to_string()},
             {"type": "image", "mimeType": "image/jpeg", "data": data},
         ],
         "isError": false,
-    }))
+    })
 }
 
 #[cfg(test)]

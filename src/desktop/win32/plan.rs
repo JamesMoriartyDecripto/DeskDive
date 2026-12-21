@@ -1,7 +1,7 @@
 //! Windows input and app selection rules, independent of the calling thread's DPI and layout.
 use std::path::PathBuf;
 
-use super::{DesktopError, Rect};
+use super::{DesktopError, FocusCandidate, FocusMatch, Rect, focus::executable_basename};
 
 pub fn pill_hit(region: Option<Rect>, x: i32, y: i32) -> bool {
     region.is_some_and(|r| r.contains(x, y))
@@ -201,6 +201,48 @@ pub fn symbol_keys(code: i16, held: impl Fn(u16) -> bool) -> Option<Vec<u16>> {
     Some(keys)
 }
 
+/// Only publish a complete snapshot. EnumWindows can fail after calling the
+/// collector, when a partial list could make an ambiguous target look unique.
+pub fn enumerate_windows(
+    enumerate: impl FnOnce(&mut Vec<FocusCandidate>) -> i32,
+) -> Result<Vec<FocusCandidate>, DesktopError> {
+    let mut windows = Vec::new();
+    if enumerate(&mut windows) == 0 {
+        return Err(DesktopError::Backend(format!(
+            "EnumWindows failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(windows)
+}
+
+/// A denied or unsettled activation is a failure. The backend reserves
+/// Ok(false) for platforms without direct window-ID activation.
+pub fn activation_result(
+    target: usize,
+    accepted: bool,
+    foreground: usize,
+) -> Result<bool, DesktopError> {
+    if target == 0 {
+        return Err(DesktopError::InvalidInput("Null Windows window ID".into()));
+    }
+    if !accepted {
+        return Err(DesktopError::Backend(format!(
+            "SetForegroundWindow refused window {target:#x}"
+        )));
+    }
+    if foreground != target {
+        let actual = match foreground {
+            0 => "unavailable".to_owned(),
+            hwnd => format!("{hwnd:#x}"),
+        };
+        return Err(DesktopError::Backend(format!(
+            "Expected foreground window {target:#x}, observed {actual}"
+        )));
+    }
+    Ok(true)
+}
+
 /// A single installed application or a local executable, never a command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppTarget<'a> {
@@ -251,6 +293,51 @@ pub fn app_target(input: &str) -> Result<AppTarget<'_>, DesktopError> {
     }
 }
 
+fn browser(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match name.to_ascii_lowercase().as_str() {
+        "chrome" | "google chrome" | "chrome.exe" => {
+            Some(("chrome.exe", &["Google", "Chrome", "Application"]))
+        }
+        "edge" | "microsoft edge" | "msedge" | "msedge.exe" => {
+            Some(("msedge.exe", &["Microsoft", "Edge", "Application"]))
+        }
+        "firefox" | "mozilla firefox" | "firefox.exe" => {
+            Some(("firefox.exe", &["Mozilla Firefox"]))
+        }
+        "brave" | "brave browser" | "brave.exe" => Some((
+            "brave.exe",
+            &["BraveSoftware", "Brave-Browser", "Application"],
+        )),
+        "vivaldi" | "vivaldi.exe" => Some(("vivaldi.exe", &["Vivaldi", "Application"])),
+        _ => None,
+    }
+}
+
+/// Standard per-user and machine installations can be absent from App Paths.
+pub fn installed_browser(name: &str, roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let (exe, folders) = browser(name)?;
+    roots
+        .into_iter()
+        .filter(|root| root.is_absolute())
+        .map(|mut root| {
+            root.extend(folders);
+            root.join(exe)
+        })
+        .find(|path| path.is_file())
+}
+
+fn executable_name(name: &str) -> Option<String> {
+    if name.contains('\\') {
+        None
+    } else if let Some((exe, _)) = browser(name) {
+        Some(exe.to_owned())
+    } else if name.to_ascii_lowercase().ends_with(".exe") {
+        Some(name.to_owned())
+    } else {
+        Some(format!("{name}.exe"))
+    }
+}
+
 /// Search an explicit PATH snapshot before consulting App Paths. Relative and
 /// empty PATH entries must not introduce a working-directory search.
 pub fn executable(
@@ -258,20 +345,38 @@ pub fn executable(
     search: &[PathBuf],
     registered: impl FnOnce(&str) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if name.contains('\\') {
-        return None;
-    }
-    let exe = if name.to_ascii_lowercase().ends_with(".exe") {
-        name.to_owned()
-    } else {
-        format!("{name}.exe")
-    };
+    let exe = executable_name(name)?;
     search
         .iter()
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(&exe))
         .find(|path| path.is_file())
         .or_else(|| registered(&exe))
+}
+
+/// Identify launch candidates by process, never by a page title or shared
+/// window class. A unique candidate still needs a foreground ID check.
+pub fn pick_launch_window<'a>(
+    windows: &'a [FocusCandidate],
+    target: &str,
+) -> Result<FocusMatch<'a>, DesktopError> {
+    let exe = match app_target(target)? {
+        AppTarget::Executable(path) => executable_basename(path),
+        AppTarget::Name(name) => executable_name(name),
+    };
+    let Some(exe) = exe else {
+        return Ok(FocusMatch::None);
+    };
+    let matches = windows
+        .iter()
+        .filter(|window| {
+            window
+                .app
+                .as_deref()
+                .is_some_and(|app| app.eq_ignore_ascii_case(&exe))
+        })
+        .collect();
+    Ok(FocusMatch::from_candidates(matches))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -289,10 +394,19 @@ pub fn start_path(id: &str) -> String {
 /// Prefer an exact registered ID, then an exact display name. Ambiguous
 /// substring matches must not start an arbitrary application.
 pub fn start_app<'a>(target: &str, apps: &'a [StartApp]) -> Option<&'a str> {
+    resolve_start_app(target, apps).ok().flatten()
+}
+
+/// Distinguish an ambiguous request from a missing Start entry at launch.
+pub fn resolve_start_app<'a>(
+    target: &str,
+    apps: &'a [StartApp],
+) -> Result<Option<&'a str>, DesktopError> {
     let needle = target.trim().to_lowercase();
     if needle.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let wanted_browser = browser(&needle);
     let mut best = None;
     let mut rank = 0;
     for app in apps {
@@ -300,15 +414,24 @@ pub fn start_app<'a>(target: &str, apps: &'a [StartApp]) -> Option<&'a str> {
             continue;
         }
         if app.id.to_lowercase() == needle {
-            return Some(&app.id);
+            return Ok(Some(&app.id));
         }
         if needle.contains('\\') {
             continue;
         }
         let name = app.name.to_lowercase();
-        let score = if name == needle {
+        // "Copilot" can be both one variant's exact label and a family name.
+        // Keep all its distinct IDs in contention for the bare request.
+        let score = if name == needle && needle != "copilot" {
             2
-        } else if name.contains(&needle) {
+        } else if let Some(expected) = wanted_browser {
+            // For example, neither Chrome Remote Desktop nor Copilot in Edge
+            // is the browser itself.
+            if browser(&name) != Some(expected) {
+                continue;
+            }
+            1
+        } else if name.contains(&needle) && (needle == "copilot" || !name.contains("copilot")) {
             1
         } else {
             continue;
@@ -320,7 +443,12 @@ pub fn start_app<'a>(target: &str, apps: &'a [StartApp]) -> Option<&'a str> {
             best = None;
         }
     }
-    best
+    if rank != 0 && best.is_none() {
+        return Err(DesktopError::InvalidInput(format!(
+            "Ambiguous Windows application {target:?}. Specify a unique name or AppID."
+        )));
+    }
+    Ok(best)
 }
 
 #[cfg(test)]

@@ -1,5 +1,8 @@
 #[path = "models_motor_fixtures.rs"]
 pub mod fixture;
+#[cfg(target_os = "linux")]
+#[path = "control_support.rs"]
+pub mod support;
 
 use deskdive::{
     bench,
@@ -49,6 +52,282 @@ fn window(id: &str, title: &str) -> WindowInfo {
         title: title.into(),
         app: Some("Files".into()),
         bounds: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod launch {
+    use super::*;
+    use deskdive::{
+        control::{Evidence, ResultMsg, SessionState, Update, start_control},
+        desktop::{FocusCandidate, InputKind, InterventionSource, win32_plan},
+    };
+    use std::{env, fs, os::unix::fs::PermissionsExt, time::Duration};
+    use support::{Harness, config, envelope};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Case {
+        Cold,
+        Background,
+        WrongWindow,
+        ActivationFailed,
+        Ambiguous,
+        EnumerationFailed,
+        Takeover,
+        Interrupted,
+    }
+
+    struct Browser {
+        io: Arc<Harness>,
+        case: Case,
+        enumerations: AtomicU64,
+        activations: AtomicU64,
+    }
+
+    impl DesktopBackend for Browser {
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            Box::pin(async move {
+                let mut frame = self.io.observe(request).await?;
+                let mut active = window(
+                    &format!("0x{:x}", self.io.window.load(Ordering::SeqCst)),
+                    "Google Chrome",
+                );
+                active.app = Some("Chrome_WidgetWin_1".into());
+                frame.active_window = Some(active);
+                if self.case == Case::Takeover && self.enumerations.load(Ordering::SeqCst) > 0 {
+                    self.io.physical(InputKind::Motion { dx: 50., dy: 0. });
+                }
+                Ok(frame)
+            })
+        }
+
+        fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
+            Box::pin(async move {
+                let first = self.enumerations.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    // The launcher has exited. Only the foreground deadline remains.
+                    tokio::time::pause();
+                }
+                let candidate = |id: &str| FocusCandidate {
+                    id: id.into(),
+                    title: "Google Chrome".into(),
+                    app: Some(
+                        match self.case {
+                            Case::Cold => "msedge.exe",
+                            Case::Ambiguous => "Copilot.exe",
+                            _ => "chrome.exe",
+                        }
+                        .into(),
+                    ),
+                    class: Some("Chrome_WidgetWin_1".into()),
+                };
+                match self.case {
+                    Case::Cold if first => return Ok(Some(vec![])),
+                    Case::Cold => self.io.window.store(0x20, Ordering::SeqCst),
+                    Case::Ambiguous => return Ok(Some(vec![candidate("0x10"), candidate("0x20")])),
+                    Case::EnumerationFailed => {
+                        return Err(DesktopError::Backend("EnumWindows failed".into()));
+                    }
+                    _ => {}
+                }
+                Ok(Some(vec![candidate("0x20")]))
+            })
+        }
+
+        fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+            assert_eq!(id, "0x20");
+            self.activations.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match self.case {
+                    Case::Background => self.io.window.store(0x20, Ordering::SeqCst),
+                    Case::ActivationFailed => {
+                        return win32_plan::activation_result(0x20, true, 0x10);
+                    }
+                    Case::Interrupted => {
+                        self.io.physical(InputKind::Key {
+                            key: "Escape".into(),
+                            pressed: true,
+                        });
+                        return std::future::pending().await;
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            })
+        }
+
+        fn apply(
+            &self,
+            _: u64,
+            _: Primitive,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            panic!("a launch must not inject input")
+        }
+
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.io.input.stream().map(Ok).boxed()
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = DesktopBackend::capabilities(&*self.io);
+            caps.intervention.as_mut().unwrap().source = InterventionSource::Win32LowLevelHook;
+            caps
+        }
+    }
+
+    async fn exercise(case: Case) {
+        const LOG: &str = "DESKDIVE_TEST_LAUNCH_LOG";
+        let target = match case {
+            Case::Cold => "Microsoft Edge",
+            Case::Ambiguous => "Copilot",
+            _ => "Google Chrome",
+        };
+        if env::var_os(LOG).is_none() {
+            // Isolate PATH so the real control path cannot start a browser.
+            let dir = tempfile::tempdir().unwrap();
+            let launcher = dir.path().join("gtk-launch");
+            fs::write(
+                &launcher,
+                "#!/bin/sh\necho \"$1\" >> \"$DESKDIVE_TEST_LAUNCH_LOG\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = tokio::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env("PATH", dir.path())
+                .env(LOG, dir.path().join("launches"))
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("launches")).unwrap(),
+                format!("{target}\n")
+            );
+            return;
+        };
+        let io = Arc::new(Harness::default());
+        io.window.store(0x10, Ordering::SeqCst);
+        let desktop = Arc::new(Browser {
+            io: io.clone(),
+            case,
+            enumerations: AtomicU64::new(0),
+            activations: AtomicU64::new(0),
+        });
+        let mut models = offline();
+        models.verify = io.clone();
+        let control = start_control(config(), desktop.clone(), io.clone(), None, models)
+            .await
+            .unwrap();
+        let before = control.observe(Default::default()).await.unwrap();
+        let result = control
+            .submit(
+                envelope(&control.status().await.unwrap()),
+                Update::SemanticAction {
+                    intent: "launch_app".into(),
+                    target: target.into(),
+                    expected_effect: "Application is in front".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let expected_activations = matches!(
+            case,
+            Case::Background | Case::WrongWindow | Case::ActivationFailed | Case::Interrupted
+        );
+        assert_eq!(
+            desktop.activations.load(Ordering::SeqCst),
+            u64::from(expected_activations)
+        );
+        assert!(io.checks.lock().unwrap().is_empty());
+        if matches!(case, Case::Cold | Case::Background) {
+            assert!(
+                matches!(result, ResultMsg::Verified(Evidence { observation_id, verdict: Verdict::Confirmed { .. }, .. })
+                if observation_id > before.observation_id && observation_id == io.captures.load(Ordering::SeqCst)),
+                "{result:?}"
+            );
+        } else {
+            let ResultMsg::AppliedUnverified { receipt, reason } = &result else {
+                panic!("{result:?}")
+            };
+            assert_eq!(receipt.observation_id, before.observation_id);
+            assert_eq!(result.wire_payload()["retryable"], false);
+            match case {
+                Case::WrongWindow => {
+                    assert!(reason.contains("deadline"), "{reason}");
+                    assert!(receipt.completed_at.elapsed() < Duration::from_secs(6));
+                }
+                Case::Takeover | Case::Interrupted => {
+                    assert!(reason.contains("cancel"), "{reason}");
+                    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+                }
+                Case::Ambiguous => assert!(reason.contains("Ambiguous"), "{reason}"),
+                Case::EnumerationFailed => assert!(reason.contains("EnumWindows"), "{reason}"),
+                Case::ActivationFailed => assert!(
+                    reason.contains("0x20") && reason.contains("0x10"),
+                    "{reason}"
+                ),
+                _ => unreachable!(),
+            }
+        }
+        control.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_edge_waits_for_its_window_without_relaunching() {
+        exercise(Case::Cold).await;
+    }
+
+    #[tokio::test]
+    async fn background_chrome_requires_a_fresh_foreground_match() {
+        exercise(Case::Background).await;
+    }
+
+    #[tokio::test]
+    async fn wrong_foreground_after_launch_preserves_receipt_without_replay() {
+        exercise(Case::WrongWindow).await;
+    }
+
+    #[tokio::test]
+    async fn unsettled_native_activation_keeps_the_launch_receipt() {
+        exercise(Case::ActivationFailed).await;
+    }
+
+    #[tokio::test]
+    async fn ambiguous_copilot_windows_are_never_activated() {
+        exercise(Case::Ambiguous).await;
+    }
+
+    #[tokio::test]
+    async fn failed_window_enumeration_preserves_the_launch_receipt() {
+        exercise(Case::EnumerationFailed).await;
+    }
+
+    #[tokio::test]
+    async fn physical_escape_during_activation_preserves_the_launch_receipt() {
+        exercise(Case::Interrupted).await;
+    }
+
+    #[tokio::test]
+    async fn takeover_during_capture_prevents_activation() {
+        exercise(Case::Takeover).await;
     }
 }
 

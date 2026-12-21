@@ -1,31 +1,31 @@
 # DeskDive
 
-> Open-source native Rust desktop control for Linux (X11 and Wayland), macOS, and Windows. Single ~14–18 MB binary (`MIT OR Apache-2.0`). Supports any AI model across 5 swappable roles, zero-CUDA offline defaults, physical takeover pause (`5.57–10.63 ms p50` on Apple M4), local `Confirm` gating unreachable via MCP, a 4-view terminal console (`deskdive ui`), an 18-command `--json` CLI, one-command `deskdive connect` for Claude Code/Codex/OpenCode/Cursor, and local ACP uplinks.
+> Open-source native Rust desktop control for Linux (X11 and Wayland), macOS, and Windows. Single ~10–14 MB binary (`MIT OR Apache-2.0`). Supports any AI model across 5 swappable roles, zero-CUDA offline defaults, physical takeover pause (`5.57–10.63 ms p50` on Apple M4), local `Confirm` gating unreachable via MCP, a 4-view terminal console (`deskdive ui`), a 19-command `--json` CLI, 8 UI languages (incl. German & Russian), optional default-off local screen recording, one-command `deskdive connect` for Claude Code/Codex/OpenCode/Cursor/Antigravity, and local ACP uplinks.
 
 ## Quick Start & Agent Setup
 
-- [Agent Setup Skill (`SKILL.md`)](https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md): Non-destructive install, `deskdive doctor --json`, and `deskdive connect <claude-code|codex|opencode|cursor>`
+- [Agent Setup Skill (`SKILL.md`)](https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md): Non-destructive install, `deskdive doctor --json`, and `deskdive connect <claude-code|codex|opencode|cursor|antigravity>`
 - [Install (Linux/macOS)](https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh) · [Install (Windows)](https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1)
 - [Example Config (`version = 1`)](https://raw.githubusercontent.com/lymvista/DeskDive/main/deskdive.example.toml): Shared provider template plus DeepSeek, Gemini 4 Live, Qwen Omni Realtime, OpenAI-compatible, Anthropic, Ollama, Whisper, Dexter, and VLX examples
-- [Full AI Context Reference (`llms-full.txt`)](https://lymvista.github.io/DeskDive/llms-full.txt): Self-contained DeskDive v0.4.0 specification, comparison table, verified metrics, and FAQ
+- [Full AI Context Reference (`llms-full.txt`)](https://lymvista.github.io/DeskDive/llms-full.txt): Self-contained DeskDive v0.4.2 specification, comparison table, verified metrics, and FAQ
 
 ## Core Guides
 
-- [Repository & Releases](https://github.com/lymvista/DeskDive) · [Homepage](https://lymvista.github.io/DeskDive/) · [简体中文主页](https://lymvista.github.io/DeskDive/zh/)
+- [Repository & Releases](https://github.com/lymvista/DeskDive) · [Homepage](https://lymvista.github.io/DeskDive/) · [简体中文主页](https://lymvista.github.io/DeskDive/zh/) · [Русский](https://lymvista.github.io/DeskDive/ru/)
 - [Architecture & Extension Guide](https://github.com/lymvista/DeskDive/blob/main/docs/architecture.md): Four-layer design across entry points, resident daemon IPC, 5-role routing, and 4 OS backends
 - [Configuration Guide](https://github.com/lymvista/DeskDive/blob/main/docs/configuration.md): 5-role TOML schema `v1`, stdin-only `0600` credentials, execution modes, and automatic `v0.3` compatibility
-- [CLI, TUI & Local ACP Guide](https://github.com/lymvista/DeskDive/blob/main/docs/cli-and-tui.md): All 18 `--json` commands, `deskdive ui` console, 6 MCP tools, and local ACP uplinks
+- [CLI, TUI & Local ACP Guide](https://github.com/lymvista/DeskDive/blob/main/docs/cli-and-tui.md): All 19 `--json` commands, `deskdive ui` console, 6 MCP tools, and local ACP uplinks
 - [macOS Guide](https://github.com/lymvista/DeskDive/blob/main/docs/macos.md) · [Linux Wayland & X11 Guide](https://github.com/lymvista/DeskDive/blob/main/docs/wayland.md)
 
 ## Comparisons & Use Cases
 
-- [DeskDive vs OpenAI Skydive](https://lymvista.github.io/DeskDive/openai-skydive-alternative/): Cross-platform, any-model open-source alternative to macOS-only ChatGPT Pro Skydive
+- [DeskDive vs OpenAI Skydive](https://lymvista.github.io/DeskDive/openai-skydive-alternative/): Cross-platform, any-model open-source alternative to OpenAI Skydive (macOS/Windows only, no Linux, weekly caps)
 - [Skydive Cost Math](https://lymvista.github.io/DeskDive/skydive-cost-math/): Subscription quota math vs local OS checks, fast local capture, and swappable model routing
 - [Local-First & Offline Setup](https://lymvista.github.io/DeskDive/local-first/): Zero-CUDA defaults and offline Ollama + local Whisper workflows
-- [EEA / UK / Switzerland Availability](https://lymvista.github.io/DeskDive/openai-skydive-alternative-eu-uk/): Cross-platform option without regional personal Pro restrictions
+- [EEA / UK / Switzerland Availability](https://lymvista.github.io/DeskDive/openai-skydive-alternative-eu-uk/): Cross-platform option without regional personal Pro/Plus restrictions
 
 ## Engineering Notes & Benchmarks
 
-- [v0.4.0 Architecture, Upgrade & Next Steps](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/): Re-architecture rationale, inline SVG diagram, `v0.3` migration, verified 4-platform measurements, and roadmap (6 languages)
+- [v0.4.0 Architecture, Upgrade & Next Steps](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/): Re-architecture rationale, inline SVG diagram, `v0.3` migration, verified 4-platform measurements, and roadmap (7 languages)
 - [Benchmarks & Verification Scope](https://github.com/lymvista/DeskDive/blob/main/docs/benchmarks.md): Full binary sizes, X11/Wayland/macOS/Windows numbers, Decider suite, and detailed platform notes
 - [v0.3.0 Protocol Notes](https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/) · [Third-Party Notices](https://raw.githubusercontent.com/lymvista/DeskDive/main/NOTICE)

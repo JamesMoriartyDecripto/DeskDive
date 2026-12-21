@@ -39,8 +39,18 @@ impl ControlValidation {
         }
     }
 
+    pub(super) fn still_request(update: &Update) -> bool {
+        matches!(update, Update::StillExport)
+            || matches!(update,
+            Update::SemanticAction {intent, ..} if ["save_screenshot", "still_export"]
+                .iter().any(|alias| intent.trim().eq_ignore_ascii_case(alias)))
+    }
+
     pub fn update(update: &Update) -> Result<(), ControlError> {
         match update {
+            Update::StillExport => Err(ControlError::InvalidRequest(
+                super::STILL_EXPORT_UNAVAILABLE.into(),
+            )),
             Update::Begin(_) => Ok(()),
             Update::Delta(text) | Update::Cancelled(text) => nonblank(text),
             Update::Ready(action) => Self::action(action),
@@ -50,6 +60,10 @@ impl ControlValidation {
                 target,
                 expected_effect,
             } => {
+                require(
+                    !Self::still_request(update),
+                    "Still export is not a semantic action",
+                )?;
                 require(
                     !intent.trim().is_empty(),
                     "intent must be a nonblank string",

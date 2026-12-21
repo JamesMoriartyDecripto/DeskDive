@@ -1,6 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use deskdive::models::{Ctx, ProfileConfig, Speech, SpeechEvent, speech};
+use deskdive::{
+    config::{AppConfig, EnvFileStore, ProviderConfig},
+    models::{Ctx, ProfileConfig, Speech, SpeechEvent, routing::build_models_for_app, speech},
+};
 use futures::{StreamExt, TryStreamExt, channel::mpsc::unbounded, stream};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -40,7 +43,44 @@ async fn local_base() -> (Arc<dyn Speech>, TcpListener) {
     (speech::build(&profile, None).unwrap(), listener)
 }
 
+fn speech_config(endpoint: String, language: Option<&str>) -> AppConfig {
+    let mut app = AppConfig::default();
+    app.ui.locale = Some("de".into());
+    app.routing.speech = "voice".into();
+    app.providers.insert(
+        "voice".into(),
+        ProviderConfig {
+            kind: "whisper".into(),
+            model: Some("base".into()),
+            endpoint: Some(endpoint),
+            transcription_language: language.map(str::to_owned),
+            ..Default::default()
+        },
+    );
+    app
+}
+
+async fn routed_base(language: Option<&str>) -> (Arc<dyn Speech>, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = speech_config(
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+        language,
+    );
+    let models = build_models_for_app(&app, &EnvFileStore::new("unused")).unwrap();
+    (models.speech, listener)
+}
+
 async fn reply(listener: &TcpListener, streaming: bool, status: &str, json: &str) -> Vec<i16> {
+    reply_with_language(listener, streaming, None, status, json).await
+}
+
+async fn reply_with_language(
+    listener: &TcpListener,
+    streaming: bool,
+    language: Option<&str>,
+    status: &str,
+    json: &str,
+) -> Vec<i16> {
     let mut socket = BufReader::new(listener.accept().await.unwrap().0);
     let mut header = String::new();
     while !header.ends_with("\r\n\r\n") {
@@ -58,6 +98,13 @@ async fn reply(listener: &TcpListener, streaming: bool, status: &str, json: &str
     let start = body.windows(4).position(|w| w == b"RIFF").unwrap();
     let fields = std::str::from_utf8(&body[..start]).unwrap();
     assert!(fields.contains("name=\"model\"\r\n\r\nbase\r\n"));
+    assert_eq!(
+        fields.matches("name=\"language\"").count(),
+        usize::from(language.is_some())
+    );
+    if let Some(tag) = language {
+        assert!(fields.contains(&format!("name=\"language\"\r\n\r\n{tag}\r\n")));
+    }
     if streaming {
         assert!(fields.contains("name=\"stream\"\r\n\r\ntrue\r\n"));
     } else {
@@ -345,6 +392,52 @@ async fn a_pause_across_rollover_does_not_upload_a_silence_only_wav() {
     }
 }
 
+#[test]
+fn binding_rejects_malformed_transcription_language_on_a_resolved_route() {
+    use deskdive::models::{Catalog, ModelError, RoutePlan, SpeechPlan};
+
+    let app = speech_config("http://127.0.0.1/v1".into(), None);
+    let mut plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+    for tag in ["", " ", "en--US", "en US", "en\r\nextra", "1n", "en_US"] {
+        let SpeechPlan::Remote(route) = &mut plan.speech else {
+            panic!("expected a transcription route");
+        };
+        route.transcription_language = Some(tag.into());
+        assert!(matches!(
+            plan.bind(&app, &EnvFileStore::new("unused"), None),
+            Err(ModelError::Config(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn transcription_language_is_independent_of_ui_locale_on_stream_and_retry() {
+    for language in [None, Some("pt-BR")] {
+        let (stt, listener) = routed_base(language).await;
+        let server = async {
+            let first = reply_with_language(
+                &listener,
+                true,
+                language,
+                "422 Unprocessable Content",
+                r#"{"error":"unsupported stream"}"#,
+            )
+            .await;
+            let retry =
+                reply_with_language(&listener, false, language, "200 OK", r#"{"text":"one"}"#)
+                    .await;
+            assert_eq!(first, retry);
+        };
+        let events = stt.open(context(), stream::iter([speech_clip()]).boxed());
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, events.try_collect::<Vec<_>>())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), transcript("one"));
+    }
+}
+
 #[tokio::test]
 async fn base_retries_the_same_wav_and_remembers_only_the_successful_fallback() {
     for status in [
@@ -554,21 +647,10 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
         event=events.try_next()=>assert_eq!(event.unwrap(),None),
         _=listener.accept()=>panic!("short noise uploaded"),
     }
-    let remote = speech::build(
-        &ProfileConfig {
-            adapter: "openai-stt".into(),
-            model: Some("base".into()),
-            endpoint: Some("https://cloud.invalid/v1".into()),
-            api_key_env: None,
-            thinking: None,
-            reasoning_effort: None,
-            cache: None,
-            timeout_secs: None,
-            vision_max_edge: None,
-        },
-        None,
-    )
-    .unwrap();
+    let app = speech_config("https://cloud.invalid/v1".into(), Some("en"));
+    let remote = build_models_for_app(&app, &EnvFileStore::new("unused"))
+        .unwrap()
+        .speech;
     let config = deskdive::control::ControlConfig {
         wake_enabled: true,
         wake_words: vec!["Dive".into()],
@@ -753,7 +835,8 @@ async fn live_rollover_preserves_the_tail_and_commits_only_at_a_pause() {
 
 #[tokio::test]
 async fn live_deltas_produce_one_latest_preview_and_one_final() {
-    let (stt, listener) = local_base().await;
+    let language = Some("zh-Hant");
+    let (stt, listener) = routed_base(language).await;
     let (mic, pcm) = unbounded();
     let mut events =
         speech::open_controlled(stt.as_ref(), context(), pcm.boxed(), &Default::default());
@@ -768,7 +851,10 @@ async fn live_deltas_produce_one_latest_preview_and_one_final() {
     sse.push_str(&format!(
         "data: {{\"type\":\"transcript.text.done\",\"text\":\"{text}\"}}\n\n"
     ));
-    let (_, event) = tokio::join!(reply(&listener, true, "200 OK", &sse), events.try_next());
+    let (_, event) = tokio::join!(
+        reply_with_language(&listener, true, language, "200 OK", &sse),
+        events.try_next()
+    );
     assert!(
         matches!(event.unwrap(),Some(SpeechEvent::Partial(ref s)) if s.ends_with('词') && s.chars().count()<=512)
     );
@@ -782,7 +868,7 @@ async fn live_deltas_produce_one_latest_preview_and_one_final() {
 
 #[tokio::test]
 async fn raw_pcm_stop_is_a_distinct_event_without_an_owner() {
-    let (stt, _listener) = local_base().await;
+    let (stt, _listener) = routed_base(Some("en")).await;
     let clap = [vec![12000; 320], vec![0; 1920]].concat();
     let pcm = stream::iter([clap.repeat(3)]).boxed();
     let mut events = speech::open_controlled(stt.as_ref(), context(), pcm, &Default::default());
@@ -833,6 +919,7 @@ async fn sidecar_request(listener: &TcpListener) -> (tokio::net::TcpStream, Vec<
     assert!(headers.contains("content-length: 256000\r\n"));
     assert!(headers.contains("content-type: application/octet-stream"));
     assert!(!headers.contains("authorization:"));
+    assert!(!headers.contains("language"));
     let mut bytes = vec![0; 256_000];
     socket.read_exact(&mut bytes).await.unwrap();
     (socket.into_inner(), bytes)
@@ -840,8 +927,9 @@ async fn sidecar_request(listener: &TcpListener) -> (tokio::net::TcpStream, Vec<
 
 #[tokio::test]
 async fn smart_turn_extends_only_below_threshold_and_falls_back_on_failure() {
+    let language = Some("es-419");
     for response in [Some("0.7"), Some("0.69"), Some("2"), None] {
-        let (stt, listener) = local_base().await;
+        let (stt, listener) = routed_base(language).await;
         let sidecar = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let settings = deskdive::config::SpeechEotConfig {
             enabled: true,
@@ -893,7 +981,14 @@ async fn smart_turn_extends_only_below_threshold_and_falls_back_on_failure() {
                 );
                 mic.unbounded_send(vec![0; 9600]).unwrap();
             }
-            reply(&listener, true, "200 OK", r#"{"text":"Dive, hello"}"#).await;
+            reply_with_language(
+                &listener,
+                true,
+                language,
+                "200 OK",
+                r#"{"text":"Dive, hello"}"#,
+            )
+            .await;
         };
         let (_, event) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(server, events.try_next())

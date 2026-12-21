@@ -1,15 +1,21 @@
 //! Public role bindings exercised against real loopback WebSocket peers.
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     config::{AppConfig, EnvFileStore},
-    control::{ExecutionMode, ResultMsg},
-    desktop::{Observation, Rect},
+    control::{ExecutionMode, PointingCue, ResultMsg},
+    desktop::{NormPoint, Observation, Rect},
     frame::FrameDelivery,
     models::{
-        Brain, BrainEvent, BrainInput, Catalog, Ctx, ModelBundle, ModelError, RoutePlan,
-        SessionMeter, SpeechEvent,
+        Brain, BrainEvent, BrainInput, Catalog, Ctx, ModelBundle, ModelError, MotorGoal, RoutePlan,
+        SessionMeter, SpeechEvent, Target, routing,
     },
 };
 use futures::{
@@ -78,6 +84,7 @@ fn models(
 struct Client {
     brain: Arc<dyn Brain>,
     input: UnboundedSender<BrainInput>,
+    polls: Arc<AtomicUsize>,
     events: UnboundedReceiver<Result<BrainEvent, ModelError>>,
 }
 
@@ -85,7 +92,13 @@ impl Client {
     fn open(models: ModelBundle, ctx: Ctx) -> Self {
         assert!(models.capabilities.brain_audio_input);
         assert!(models.capabilities.brain_video);
-        let (input, source) = unbounded();
+        let (input, mut source) = unbounded();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = polls.clone();
+        let source = stream::poll_fn(move |cx| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            source.poll_next_unpin(cx)
+        });
         let (tx, events) = unbounded();
         let mut stream = models.brain.open(ctx, source.boxed());
         tokio::spawn(async move {
@@ -98,6 +111,7 @@ impl Client {
         Self {
             brain: models.brain,
             input,
+            polls,
             events,
         }
     }
@@ -145,8 +159,14 @@ async fn send(socket: &mut Socket, value: Value) {
 
 async fn accept(listener: &TcpListener, path: &str, header: Option<&str>) -> Socket {
     let (tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    upgrade(tcp, path, header).await
+}
+
+async fn upgrade(tcp: TcpStream, path: &str, header: Option<&str>) -> Socket {
     accept_hdr_async(tcp, |req: &Request, res: Response| {
         assert_eq!(req.uri().to_string(), path);
+        assert!(!req.headers().contains_key("proxy-authorization"));
+        assert!(!req.headers().contains_key("x-project"));
         let auth = req.headers().get("authorization");
         let google = req.headers().get("x-goog-api-key");
         match header {
@@ -164,6 +184,131 @@ async fn accept(listener: &TcpListener, path: &str, header: Option<&str>) -> Soc
     })
     .await
     .unwrap()
+}
+
+async fn run_model_routes(endpoint: &str) {
+    let url = url::Url::parse(endpoint).unwrap();
+    assert!(routing::endpoint_reachable(&url).await);
+    deskdive::diagnostics::probe(&url).await.unwrap();
+    let mut app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [routing]
+        brain="live"
+        motor="pointer"
+        [providers.live]
+        kind="openai"
+        protocol="openai-realtime"
+        endpoint="{endpoint}"
+        model="vision"
+        api_key_env="CARGO_PKG_NAME"
+        http_headers={{x-project="http-only"}}
+        [providers.pointer]
+        kind="dexter"
+        endpoint="{endpoint}"
+        api_key_env="CARGO_PKG_NAME"
+        http_headers={{x-project="http-only"}}
+    "#
+    ))
+    .unwrap();
+    let store = EnvFileStore::new("unused");
+    assert!(routing::authenticate_realtime(&app.providers["live"], &store).await);
+    let models = routing::build_models_for_app(&app, &store).unwrap();
+    let ctx = context(ExecutionMode::Standard);
+    let mut brain = models.brain.open(ctx.clone(), stream::pending().boxed());
+    assert!(matches!(
+        brain.try_next().await.unwrap(),
+        Some(BrainEvent::EpochStarted { .. })
+    ));
+    drop(brain);
+
+    app.routing.brain = "disabled".into();
+    app.routing.speech = "live".into();
+    let models = routing::build_models_for_app(&app, &store).unwrap();
+    let speech = models
+        .speech
+        .open(ctx.clone(), stream::iter([vec![5, 10]]).boxed());
+    let events = speech.try_collect::<Vec<_>>().await.unwrap();
+    assert!(events.contains(&SpeechEvent::Final("ok".into())));
+
+    let goal = MotorGoal::Locate {
+        query: Target::Query("Edit".into()),
+    };
+    let mut motor = models
+        .motor
+        .run(ctx, goal, stream::iter([observation()]).boxed());
+    // The peer closes after reading the initial v106 config.
+    assert!(matches!(
+        motor.next().await,
+        Some(Err(ModelError::Transport(_)))
+    ));
+}
+
+#[tokio::test]
+async fn probes_stay_direct_while_auth_brain_speech_and_dexter_use_connect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const ORIGIN: &str = "DESKDIVE_TEST_WS_ORIGIN";
+    if let Ok(endpoint) = std::env::var(ORIGIN) {
+        return run_model_routes(&endpoint).await;
+    }
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .kill_on_drop(true)
+        .arg("--exact")
+        .arg("probes_stay_direct_while_auth_brain_speech_and_dexter_use_connect")
+        .env(ORIGIN, format!("ws://{addr}"))
+        .env(
+            "HTTP_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .env("ALL_PROXY", "unsupported://unused")
+        .env("NO_PROXY", "other.invalid")
+        .env_remove("REQUEST_METHOD");
+    let client = async {
+        let result = child.output().await.unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    };
+    let tunnel = async |path: &str| {
+        let (mut tcp, _) = tokio::select! {
+            _ = origin.accept() => panic!("{path} bypassed the proxy"),
+            result = proxy.accept() => result.unwrap(),
+        };
+        let expected = format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let mut head = vec![0; expected.len()];
+        tcp.read_exact(&mut head).await.unwrap();
+        assert_eq!(head, expected.as_bytes());
+        tcp.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        upgrade(tcp, path, Some("bearer")).await
+    };
+    let server = async {
+        let (mut probe, _) = origin.accept().await.unwrap();
+        assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
+        accept(&origin, "/", None).await;
+        for _ in 0..2 {
+            configure(&mut tunnel("/v1/realtime?model=vision").await).await;
+        }
+        let mut speech = tunnel("/v1/realtime?intent=transcription").await;
+        configure(&mut speech).await;
+        assert_eq!(read(&mut speech).await["type"], "input_audio_buffer.append");
+        assert_eq!(read(&mut speech).await["type"], "input_audio_buffer.commit");
+        send(&mut speech, json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"ok"})).await;
+        let mut motor = tunnel("/ws").await;
+        let packet = motor.next().await.unwrap().unwrap().into_data();
+        let config: Value = rmp_serde::from_slice(&packet).unwrap();
+        assert_eq!(config["type"], "config");
+        assert_eq!(config["protocol_version"], 106);
+    };
+    timeout(WAIT, async { tokio::join!(client, server) })
+        .await
+        .unwrap();
 }
 
 async fn configure(socket: &mut Socket) -> Value {
@@ -492,6 +637,212 @@ async fn gemini_early_turn_complete_finishes_on_eof_with_an_unanswered_tool() {
     ));
 }
 
+fn observation() -> Observation {
+    Observation {
+        observation_id: 19,
+        captured_at: Instant::now(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 24,
+        },
+        frame: Arc::new(image::RgbaImage::new(32, 24)),
+        monitors: vec![],
+        active_window: None,
+        pointer: None,
+    }
+}
+
+#[tokio::test]
+async fn pointing_sends_two_real_items_and_never_aliases_a_mark_as_clean() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, mut ws) = Client::standard(&listener).await;
+    let mut source = observation();
+    let original = source.frame.as_raw().clone();
+    let input = client.input.clone();
+    let offer = |source: &Observation| {
+        input
+            .unbounded_send(BrainInput::Observation {
+                observation: source.clone(),
+                scene_revision: 4,
+            })
+            .unwrap();
+    };
+    offer(&source);
+    let clean = read(&mut ws).await;
+    assert_eq!(clean["item"]["content"][0]["type"], "input_image");
+    let BrainEvent::FrameDelivery {
+        epoch,
+        delivery: FrameDelivery::Sent(19),
+    } = client.next().await
+    else {
+        panic!("expected a clean baseline")
+    };
+    let next_interval = || async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+    };
+    next_interval().await;
+    source.observation_id = 20;
+    offer(&source);
+    assert_eq!(
+        client.next().await,
+        BrainEvent::FrameDelivery {
+            epoch,
+            delivery: FrameDelivery::Unchanged {
+                observation_id: 20,
+                last_sent_observation_id: 19
+            },
+        }
+    );
+    let point = |epoch, scene_revision, position| {
+        input
+            .unbounded_send(BrainInput::Pointing {
+                epoch,
+                observation: source.clone(),
+                scene_revision,
+                cue: PointingCue {
+                    observation_id: 20,
+                    point: position,
+                },
+            })
+            .unwrap();
+    };
+    let held = Some(NormPoint { x: 0.5, y: 0.5 });
+    let mut stale = epoch;
+    stale.connection_id.0 += 1;
+    point(stale, 4, held);
+    point(epoch, 3, held);
+    point(epoch, 4, held);
+    point(epoch, 4, None);
+    let marked = read(&mut ws).await;
+    assert_eq!(marked["item"]["content"][0]["type"], "input_image");
+    assert_ne!(marked, clean);
+    assert_eq!(read(&mut ws).await, clean);
+    let sent = |id| BrainEvent::FrameDelivery {
+        epoch,
+        delivery: FrameDelivery::Sent(id),
+    };
+    assert_eq!(client.next().await, sent(20));
+    assert_eq!(client.next().await, sent(20));
+
+    // Advance past the normal image interval but stay below the heartbeat.
+    tokio::task::yield_now().await;
+    let polls = client.polls.load(Ordering::Relaxed);
+    next_interval().await;
+    tokio::task::yield_now().await;
+    assert_eq!(client.polls.load(Ordering::Relaxed), polls);
+
+    point(epoch, 4, held);
+    assert_eq!(read(&mut ws).await, marked);
+    assert_eq!(client.next().await, sent(20));
+    next_interval().await;
+    let mut newer = source.clone();
+    newer.observation_id = 21;
+    offer(&newer);
+    assert_eq!(client.next().await, sent(21));
+    assert_eq!(read(&mut ws).await, clean);
+    point(epoch, 4, held);
+    point(epoch, 4, None);
+    assert!(
+        timeout(Duration::from_millis(100), ws.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(client.brain.usage().images_sent, 5);
+    assert_eq!(client.brain.usage().frames_skipped, 1);
+    assert_eq!(source.frame.as_raw(), &original);
+}
+
+#[test]
+fn cancellation_discards_a_blocked_pointing_encode_and_queued_release() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, mut ws) = Client::standard(&listener).await;
+        let source = observation();
+        client
+            .input
+            .unbounded_send(BrainInput::Observation {
+                observation: source.clone(),
+                scene_revision: 4,
+            })
+            .unwrap();
+        let clean = read(&mut ws).await;
+        assert_eq!(clean["item"]["content"][0]["type"], "input_image");
+        let BrainEvent::FrameDelivery {
+            epoch,
+            delivery: FrameDelivery::Sent(19),
+        } = client.next().await
+        else {
+            panic!("expected the initial upload")
+        };
+
+        let input = client.input.clone();
+        let cue = |point| {
+            input
+                .unbounded_send(BrainInput::Pointing {
+                    epoch,
+                    observation: source.clone(),
+                    scene_revision: 4,
+                    cue: PointingCue {
+                        observation_id: 19,
+                        point,
+                    },
+                })
+                .unwrap()
+        };
+        cue(Some(NormPoint { x: 0.5, y: 0.5 }));
+        assert_ne!(read(&mut ws).await, clean);
+        assert_eq!(
+            client.next().await,
+            BrainEvent::FrameDelivery {
+                epoch,
+                delivery: FrameDelivery::Sent(19),
+            }
+        );
+        // Keep the next movement blocked until the server cancels.
+        let (release, gate) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || gate.recv_timeout(WAIT));
+        let point = Some(NormPoint { x: 0.2, y: 0.8 });
+        cue(point);
+        cue(None);
+        input
+            .unbounded_send(BrainInput::Audio(vec![1; 32]))
+            .unwrap();
+        assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+        send(
+            &mut ws,
+            json!({"type":"response.done","response":{"id":"old","status":"cancelled"}}),
+        )
+        .await;
+        assert_eq!(client.next().await, BrainEvent::Interrupted);
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        // A retained socket needs its clean replacement, but no receipt or
+        // marked motion from the retired response belongs to the new turn.
+        assert_eq!(read(&mut ws).await, clean);
+        cue(point);
+        input
+            .unbounded_send(BrainInput::Audio(vec![2; 32]))
+            .unwrap();
+        assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+        assert!(
+            timeout(Duration::from_millis(100), ws.next())
+                .await
+                .is_err()
+        );
+        assert!(client.events.try_recv().is_err());
+        assert_eq!(client.brain.usage().images_sent, 3);
+    });
+}
+
 #[tokio::test]
 async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_across_packets() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -507,20 +858,7 @@ async fn image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_
         .input
         .unbounded_send(BrainInput::Observation {
             scene_revision: 4,
-            observation: Observation {
-                observation_id: 19,
-                captured_at: Instant::now(),
-                bounds: Rect {
-                    x: 0,
-                    y: 0,
-                    width: 32,
-                    height: 24,
-                },
-                frame: Arc::new(image::RgbaImage::new(32, 24)),
-                monitors: vec![],
-                active_window: None,
-                pointer: None,
-            },
+            observation: observation(),
         })
         .unwrap();
     assert_eq!(read(&mut ws).await["item"]["content"][0]["text"], "inspect");

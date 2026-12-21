@@ -4,7 +4,9 @@ use std::future::Future;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    desktop::{FocusMatch, Primitive, focus::pick_focus_window},
+    desktop::{
+        FocusMatch, InterventionSource, Primitive, TextEntryEvidence, focus::pick_focus_window,
+    },
     models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
     overlay::{
         ConfirmPreview, HudContext, HudPresentation, PillState, ReviewPrompt, Scene,
@@ -18,6 +20,8 @@ use super::*;
 pub(super) struct Work {
     pub ctx: Ctx,
     pub pacing: ActionPacing,
+    pub post_action: PostAction,
+    pub entry: Option<TextEntryEvidence>,
     pub desktop: Arc<dyn DesktopBackend>,
     pub verify: Arc<dyn Verify>,
     pub motor: Arc<dyn Motor>,
@@ -253,6 +257,11 @@ impl Work {
         // Even a backend returning immediately must give pending takeover events
         // a chance to preempt the next primitive in a burst.
         tokio::task::yield_now().await;
+        #[cfg(target_os = "macos")]
+        if let Some(focus @ TextEntryEvidence::UnknownFocus { .. }) = self.entry.take() {
+            let apply = self.apply_now(frame.observation_id, primitive);
+            return crate::desktop::macos::protected::with_reviewed_focus(focus, apply).await;
+        }
         self.apply_now(frame.observation_id, primitive).await
     }
 
@@ -263,6 +272,7 @@ impl Work {
         source: Rect,
     ) -> Result<ResolvedAction, ControlError> {
         let step = match update {
+            Update::StillExport => ResolvedStep::StillExport,
             Update::Ready(Action::Move { target }) => {
                 ResolvedStep::Move(self.locate(frame, source, target).await?)
             }
@@ -328,24 +338,21 @@ impl Work {
         })
     }
 
+    pub(super) async fn refresh_review(
+        &mut self,
+        before: &Observation,
+        pin: &ResolvedAction,
+    ) -> Result<(), ControlError> {
+        let fresh = self.capture(self.capture_request.clone()).await?;
+        gate::recheck(before, &fresh, pin).map_err(ControlError::ReviewRejected)
+    }
+
     async fn drive_fresh(
         &mut self,
         before: &mut Observation,
         goal: MotorGoal,
         pin: Option<&ResolvedAction>,
-    ) -> Result<Result<(Receipt, Option<Rect>), String>, ControlError> {
-        if self.continuous
-            && motion::needs_continuous_samples(&goal)
-            && before.captured_at.elapsed() >= motion::FRAME_PERIOD
-        {
-            let fresh = self.capture(self.capture_request.clone()).await?;
-            if pin.is_some()
-                && let Gate::Block(reason) = gate::recheck(before, &fresh)
-            {
-                return Ok(Err(reason));
-            }
-            *before = fresh;
-        }
+    ) -> Result<(Receipt, Option<Rect>), ControlError> {
         if let Some(pin) = pin {
             let point = |(x, y)| NormPoint::from_pixel(before.bounds, x, y);
             let primitive = match pin.step {
@@ -370,7 +377,11 @@ impl Work {
                     to: point(to.point)?,
                     button: MouseButton::Left,
                 },
-                _ => return Ok(Err("Missing reviewed coordinates".into())),
+                _ => {
+                    return Err(ControlError::ReviewRejected(
+                        ReviewRejection::EvidenceUnavailable,
+                    ));
+                }
             };
             let roi = match pin.step {
                 ResolvedStep::Click { target, .. } | ResolvedStep::Scroll { target, .. } => {
@@ -382,9 +393,15 @@ impl Work {
                 _ => None,
             };
             let receipt = self.apply(before, primitive).await?;
-            return Ok(Ok((receipt, roi)));
+            return Ok((receipt, roi));
         }
-        self.drive(before, goal).await.map(Ok)
+        if self.continuous
+            && motion::needs_continuous_samples(&goal)
+            && before.captured_at.elapsed() >= motion::FRAME_PERIOD
+        {
+            *before = self.capture(self.capture_request.clone()).await?;
+        }
+        self.drive(before, goal).await
     }
 
     /// Refresh the live foreground observation whenever `before` appears to
@@ -414,6 +431,73 @@ impl Work {
                 elapsed: started_at.elapsed(),
             })
         }))
+    }
+
+    pub(super) async fn export_still(
+        &self,
+        settings: crate::config::ScreenshotSettings,
+        original: Option<Box<Observation>>,
+        mut scene: Scene,
+        mut context: HudContext,
+    ) -> ResultMsg {
+        use crate::i18n::MsgKey::{StillExportFailed, StillExportSaved, StillExportSaving};
+        let save = async {
+            let source = match original {
+                Some(frame) => *frame,
+                None => self
+                    .capture_raw(self.capture_request.clone(), None)
+                    .await
+                    .ok()?,
+            };
+            if source.observation_id == 0
+                || source.frame.len() > crate::desktop::FRAME_HISTORY_BYTES
+                || !self.overlay.is_visible_surface()
+            {
+                return None;
+            }
+            scene.shapes.clear();
+            context.notice = Some(StillExportSaving);
+            self.wait(self.overlay.present_hud(scene.clone(), context.clone()))
+                .await
+                .ok()?;
+            let cancel = self.ctx.cancellation_token.clone();
+            let staged = tokio::task::spawn_blocking(move || {
+                let mut png = std::io::Cursor::new(Vec::new());
+                source
+                    .frame
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .ok()?;
+                crate::screenshots::stage_png(&settings, png.get_ref(), &cancel).ok()
+            })
+            .await
+            .ok()??;
+            // Poll any queued cancellation before allowing publication.
+            tokio::task::yield_now().await;
+            if self.ctx.cancellation_token.is_cancelled()
+                || Instant::now() >= self.ctx.deadline
+                || !self.overlay.is_visible_surface()
+            {
+                return None;
+            }
+            tokio::task::spawn_blocking(move || staged.commit())
+                .await
+                .ok()?
+                .ok()?;
+            Some(source.observation_id)
+        }
+        .await;
+        if !self.ctx.cancellation_token.is_cancelled() {
+            context.notice = Some(if save.is_some() {
+                StillExportSaved
+            } else {
+                StillExportFailed
+            });
+            let _ = self.wait(self.overlay.present_hud(scene, context)).await;
+        }
+        save.map_or_else(
+            || ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into()),
+            |observation_id| ResultMsg::StillExported { observation_id },
+        )
     }
 
     pub async fn execute(
@@ -475,16 +559,22 @@ impl Work {
                 None,
             ));
         }
-        if gate::acts_on_desktop(&update) {
-            let permitted = if pin.is_some() {
-                ExecutionMode::StepConfirm
-            } else {
-                ExecutionMode::Standard
-            };
-            if self.ctx.execution_mode.is_stricter_than(permitted) {
-                return Ok(ResultMsg::Failed(
-                    "Desktop input not authorized in this mode".into(),
-                ));
+        match gate::effect(&update) {
+            gate::Effect::ReadOnly => {}
+            gate::Effect::StillExport => {
+                return Ok(ResultMsg::Failed(STILL_EXPORT_UNAVAILABLE.into()));
+            }
+            gate::Effect::DesktopInput => {
+                let permitted = if pin.is_some() {
+                    ExecutionMode::StepConfirm
+                } else {
+                    ExecutionMode::Standard
+                };
+                if self.ctx.execution_mode.is_stricter_than(permitted) {
+                    return Ok(ResultMsg::Failed(
+                        "Desktop input not authorized in this mode".into(),
+                    ));
+                }
             }
         }
         let mut before = if instant && matches!(update, Update::Ready(Action::Key { .. })) {
@@ -618,6 +708,22 @@ impl Work {
                             started_at,
                             completed_at: Instant::now(),
                         };
+                        let win32 = cfg!(windows)
+                            || self.desktop.capabilities().intervention.is_some_and(|cap| {
+                                cap.source == InterventionSource::Win32LowLevelHook
+                            });
+                        if name == "launch_app" && win32 {
+                            let result = native::reconcile_foreground(self, &target, receipt).await;
+                            return Ok(match result {
+                                Ok(evidence) => ResultMsg::Verified(evidence),
+                                Err(error) => ResultMsg::AppliedUnverified {
+                                    receipt,
+                                    reason: format!(
+                                        "Launch dispatched. Foreground unverified: {error}"
+                                    ),
+                                },
+                            });
+                        }
                         (receipt, None)
                     }
                     name if name == "click" || gate::destructive(name) => {
@@ -632,10 +738,7 @@ impl Work {
                             count: 1,
                         })?;
                         grounded = true;
-                        match self.drive_fresh(&mut before, goal, pin).await? {
-                            Ok(result) => result,
-                            Err(reason) => return Ok(ResultMsg::Failed(reason)),
-                        }
+                        self.drive_fresh(&mut before, goal, pin).await?
                     }
                     _ => return Ok(ResultMsg::Failed("Unsupported semantic action".into())),
                 }
@@ -663,13 +766,8 @@ impl Work {
                 }
                 .into();
                 grounded = true;
-                match self
-                    .drive_fresh(&mut before, motion::goal(action)?, pin)
+                self.drive_fresh(&mut before, motion::goal(action)?, pin)
                     .await?
-                {
-                    Ok(result) => result,
-                    Err(reason) => return Ok(ResultMsg::Failed(reason)),
-                }
             }
             Update::Block(_) => {
                 return Ok(ResultMsg::Failed(
@@ -678,7 +776,7 @@ impl Work {
             }
             _ => return Ok(ResultMsg::Failed("Unsupported action".into())),
         };
-        if instant || effect.is_empty() {
+        if instant || effect.is_empty() || self.post_action == PostAction::ClientManaged {
             let grounding =
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));

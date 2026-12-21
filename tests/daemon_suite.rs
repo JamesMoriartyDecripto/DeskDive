@@ -747,29 +747,87 @@ async fn default_ipc_socket_serves_short_and_long_homes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn private_socket_recovers_dead_instance_and_shuts_down() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let endpoint = dir.path().join("run/local.sock");
-    std::fs::create_dir(endpoint.parent().unwrap()).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(&endpoint).unwrap());
+    use std::{
+        env, fs,
+        io::ErrorKind,
+        os::unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+            net::{UnixListener, UnixStream},
+        },
+        path::Path,
+        process::Command,
+    };
+
+    const TEST: &str = "private_socket_recovers_dead_instance_and_shuts_down";
+    const CONTENDER: &str = "DESKDIVE_TEST_BUSY_SOCKET";
+    if let Some(endpoint) = env::var_os(CONTENDER) {
+        let dir = tempfile::tempdir().unwrap();
+        let error = spawn_ipc_server(endpoint, resident(dir.path()).await).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AddrInUse);
+        return;
+    }
+
+    // A parallel test can fork between bind and drop, keeping the listener alive until exec.
+    if !isolated_home(TEST) {
+        return;
+    }
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let run = dir.path().join("run");
+    fs::DirBuilder::new().mode(0o750).create(&run).unwrap();
+    let endpoint = run.join("local.sock");
+    let lock_path = run.join("local.sock.lock");
+    let identity = |path: &Path| {
+        let meta = path.symlink_metadata().unwrap();
+        (meta.dev(), meta.ino())
+    };
+    let assert_in_use = |state: &str| {
+        let before = identity(&endpoint);
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST, "--test-threads=1", "-q"])
+            .env(CONTENDER, &endpoint)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{state} contender returned {output:?}"
+        );
+        assert_eq!(identity(&endpoint), before, "{state}");
+    };
+
+    // An extra descriptor keeps an unrelated listener reachable without the daemon lock.
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    let inherited = listener.try_clone().unwrap();
+    drop(listener);
+    assert_in_use("live listener without a lock");
+    drop(inherited);
+    assert_eq!(
+        UnixStream::connect(&endpoint).unwrap_err().kind(),
+        ErrorKind::ConnectionRefused
+    );
+
+    // Even a refused endpoint must survive contention until the owner releases the lock.
+    let lock = fs::File::options().write(true).open(&lock_path).unwrap();
+    let lock_id = identity(&lock_path);
+    lock.try_lock().unwrap();
+    assert_in_use("stale socket with a held lock");
+    lock.unlock().unwrap();
+
     let server = resident(dir.path()).await;
     let task = spawn_ipc_server(&endpoint, server.clone()).unwrap();
-    assert!(spawn_ipc_server(&endpoint, server.clone()).is_err());
-    assert_eq!(
-        endpoint.metadata().unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        endpoint
-            .parent()
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    assert_in_use("running daemon");
+    assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    assert_eq!(identity(&lock_path), lock_id);
+    assert!(endpoint.symlink_metadata().unwrap().file_type().is_socket());
+    let uid = dir.path().metadata().unwrap().uid();
+    for (path, mode) in [(&run, 0o700), (&endpoint, 0o600), (&lock_path, 0o600)] {
+        let meta = path.symlink_metadata().unwrap();
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o777, mode);
+    }
+    let peer = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
+    assert_eq!(peer.peer_cred().unwrap().uid(), uid);
+    drop(peer);
+
     let client = LocalIpcClient::new(&endpoint);
     let IpcResponse::Status(status) = client.request(IpcRequest::Status).await.unwrap() else {
         panic!()
@@ -786,8 +844,14 @@ async fn private_socket_recovers_dead_instance_and_shuts_down() {
         IpcResponse::Accepted
     );
     task.await.unwrap().unwrap();
-    assert!(!endpoint.exists());
+    assert_eq!(
+        endpoint.symlink_metadata().unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(identity(&lock_path), lock_id);
+    lock.try_lock().unwrap();
 }
+
 #[tokio::test]
 async fn settings_are_versioned_and_only_panel_can_relax_mode() {
     if !isolated_home("settings_are_versioned_and_only_panel_can_relax_mode") {
@@ -1082,7 +1146,8 @@ rpc(id=again["id"],result={{"stopReason":"end_turn"}})
         assert_eq!(
             server
                 .request(IpcRequest::Prompt {
-                    text: "other".into()
+                    // A local command reaches grant admission with this disabled Brain.
+                    text: "scroll down".into()
                 })
                 .await,
             IpcResponse::Busy {
@@ -1770,57 +1835,128 @@ async fn ipc_v2_rejects_v1_mutations_and_keeps_status_compatible() {
             IpcResponse::Status(s) if s.settings.locale == Locale::Ru));
     }
 
-    // Unversioned v1 IpcRequest::Pause mutation is cleanly rejected with protocol_mismatch.
-    let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
-    let pause_bytes = rmp_serde::to_vec_named(&IpcRequest::Pause).unwrap();
-    stream.write_u32(pause_bytes.len() as u32).await.unwrap();
-    stream.write_all(&pause_bytes).await.unwrap();
-    stream.flush().await.unwrap();
-    let len = stream.read_u32().await.unwrap() as usize;
-    let mut buf = vec![0; len];
-    stream.read_exact(&mut buf).await.unwrap();
-    let pause_resp: IpcResponse = rmp_serde::from_slice(&buf).unwrap();
-    assert!(matches!(
-        pause_resp,
-        IpcResponse::Error { ref code, .. } if code == "protocol_mismatch"
-    ));
+    let before = server.control().status().await.unwrap();
+    for bytes in [
+        rmp_serde::to_vec_named(&IpcRequest::Pause).unwrap(),
+        rmp_serde::to_vec_named(&IpcWireRequest {
+            protocol_version: 1,
+            request: IpcRequest::SubmitWithOptions {
+                envelope: support::envelope(&before),
+                owner: Some(GrantOwner::Mcp),
+                update: point_move(),
+                options: deskdive::host::SubmitOptions {
+                    return_observation: true,
+                    ..Default::default()
+                },
+            },
+        })
+        .unwrap(),
+    ] {
+        let mut stream = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
+        stream.write_u32(bytes.len() as u32).await.unwrap();
+        stream.write_all(&bytes).await.unwrap();
+        let mut buf = vec![0; stream.read_u32().await.unwrap() as usize];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert!(matches!(
+            rmp_serde::from_slice::<IpcResponse>(&buf).unwrap(),
+            IpcResponse::Error { code, .. } if code == "protocol_mismatch"
+        ));
+    }
+    assert_eq!(server.control().status().await.unwrap(), before);
 
     server.cancellation_token().cancel();
     task.await.unwrap().unwrap();
 }
 
 #[cfg(unix)]
+fn point_move() -> deskdive::control::Update {
+    use deskdive::{
+        control::{Action, Update},
+        desktop::NormPoint,
+        models::Target,
+    };
+    Update::Ready(Action::Move {
+        target: Target::Point(NormPoint { x: 0.25, y: 0.5 }),
+    })
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn status_falls_back_once_when_an_older_v2_daemon_closes_the_stream() {
-    use deskdive::daemon::ipc::IpcWireRequest;
+    use deskdive::{
+        daemon::ipc::IpcWireRequest,
+        host::{Host, HostError, IpcHost, PostAction, SubmissionOutcome, SubmitOptions},
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = tempfile::tempdir().unwrap();
     let endpoint = dir.path().join("old.sock");
     let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
     let server = resident(dir.path()).await;
+    let owner = Some(GrantOwner::Mcp);
+    let header = support::envelope(&server.control().status().await.unwrap());
+    let legacy = IpcRequest::Submit {
+        envelope: header.clone(),
+        update: point_move(),
+        owner,
+    };
     let peer = async {
-        for expected in [IpcRequest::StatusCurrent, IpcRequest::Status] {
+        for expected in [
+            IpcRequest::StatusCurrent,
+            IpcRequest::Status,
+            IpcRequest::SubmitCapabilities,
+            IpcRequest::SubmitCapabilities,
+            IpcRequest::SubmitCapabilities,
+            legacy,
+        ] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = vec![0; stream.read_u32().await.unwrap() as usize];
             stream.read_exact(&mut bytes).await.unwrap();
             let wire: IpcWireRequest = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(wire.protocol_version, 2);
             assert_eq!(wire.request, expected);
-            if expected == IpcRequest::Status {
+            if matches!(expected, IpcRequest::Status | IpcRequest::Submit { .. }) {
                 let bytes = rmp_serde::to_vec_named(&server.request(expected).await).unwrap();
                 stream.write_u32(bytes.len() as u32).await.unwrap();
                 stream.write_all(&bytes).await.unwrap();
             }
         }
     };
-    let client = LocalIpcClient::new(endpoint);
-    let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        tokio::join!(client.status(), peer)
+    let client = async {
+        let host = IpcHost::attach(Arc::new(LocalIpcClient::new(endpoint)))
+            .await
+            .unwrap()
+            .unwrap();
+        for (post_action, return_observation) in [
+            (PostAction::Automatic, true),
+            (PostAction::ClientManaged, false),
+            (PostAction::ClientManaged, true),
+        ] {
+            let options = SubmitOptions {
+                post_action,
+                return_observation,
+            };
+            let error = host
+                .submit_with_options(owner, header.clone(), point_move(), options)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, HostError::Unavailable(ref message) if message.contains("unsupported")),
+                "{error}"
+            );
+        }
+        let reply = host
+            .submit_with_options(owner, header, point_move(), SubmitOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(reply.outcome, SubmissionOutcome::Applied { .. }));
+        assert!(reply.observation.is_none());
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(client, peer)
     })
     .await
     .unwrap();
-    assert!(matches!(reply.unwrap(), IpcResponse::Status(_)));
 }
 
 #[tokio::test]
@@ -1848,7 +1984,7 @@ async fn acp_denies_without_a_surface_and_cancels_on_pause_and_escape() {
         overlay::{NoopOverlay, Overlay},
     };
     use uplink_tests::wire::{ACP, agent};
-    for scenario in ["headless", "pause", "escape"] {
+    for scenario in ["headless", "pause", "escape", "external_escape"] {
         let check = if scenario == "headless" {
             ""
         } else {
@@ -1878,7 +2014,10 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
         );
         let desktop = Arc::new(deskdive::desktop::FakeDesktop::new());
         let control = deskdive::control::start_control(
-            support::config(),
+            deskdive::control::ControlConfig {
+                interrupt_on_external_input: scenario == "external_escape",
+                ..support::config()
+            },
             desktop.clone(),
             Arc::new(FakeOverlay::new()),
             None,
@@ -1924,10 +2063,23 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
                         IpcResponse::Accepted
                     );
                 } else {
-                    desktop.inject_physical(InputKind::Key {
+                    let escape = InputKind::Key {
                         key: "Escape".into(),
                         pressed: true,
-                    });
+                    };
+                    desktop.inject(
+                        deskdive::desktop::InputSource::ExternalInjected,
+                        escape.clone(),
+                    );
+                    if scenario == "escape" {
+                        let IpcResponse::Status(s) =
+                            server.request(IpcRequest::StatusCurrent).await
+                        else {
+                            panic!()
+                        };
+                        assert_eq!(s.active_jobs, 1);
+                        desktop.inject_physical(escape);
+                    }
                 }
             }
             loop {
@@ -1937,6 +2089,17 @@ rpc(id=req["id"],result={{"stopReason":"cancelled"}})
                 if status.active_jobs == 0 {
                     assert!(!status.permission_pending);
                     assert_eq!(status.grant_owner, None);
+                    if scenario.ends_with("escape") {
+                        use deskdive::control::PauseCause;
+                        assert_eq!(
+                            status.session.pause_cause,
+                            Some(if scenario == "external_escape" {
+                                PauseCause::ExternalInput
+                            } else {
+                                PauseCause::PhysicalTakeover
+                            })
+                        );
+                    }
                     break;
                 }
                 tokio::task::yield_now().await;

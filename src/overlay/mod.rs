@@ -53,6 +53,13 @@ pub fn platform_overlay_with_top_offset(
 pub fn platform_overlay_with_options(
     options: HudOptions,
 ) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    if options.share_annotations && !cfg!(target_os = "windows") {
+        return Err(OverlayError::Unavailable(
+            crate::i18n::I18nCatalog::new(options.locale)
+                .text(crate::i18n::MsgKey::ShareAnnotationsUnavailable)
+                .into(),
+        ));
+    }
     #[cfg(target_os = "linux")]
     if uses_native_wayland(&crate::session::resolve()) {
         #[cfg(feature = "wayland")]
@@ -121,6 +128,7 @@ mod tests {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudOptions {
+    pub share_annotations: bool,
     /// Physical pixels, including on Retina displays.
     pub top_offset: u32,
     pub scale: Option<f32>,
@@ -134,6 +142,7 @@ pub struct HudOptions {
 impl Default for HudOptions {
     fn default() -> Self {
         Self {
+            share_annotations: false,
             top_offset: DEFAULT_TOP_OFFSET,
             scale: None,
             anchor: crate::config::HudAnchor::default(),
@@ -154,6 +163,10 @@ pub enum CaptureStrategy {
 
 #[derive(Clone, Debug, Default)]
 pub struct HudContext {
+    /// Local conversational pointer, excluded from shared annotations.
+    pub pointing_cue: Option<NormPoint>,
+    pub pause_cause: Option<crate::control::PauseCause>,
+    pub notice: Option<crate::i18n::MsgKey>,
     pub generation_id: u64,
     pub command: Option<std::sync::Arc<str>>,
     pub presentation: HudPresentation,
@@ -305,6 +318,9 @@ trait Surfaces {
     fn take_canvas_reset(&mut self) -> bool {
         false
     }
+    fn clean_recording(&self) -> bool {
+        false
+    }
     fn supports_confirmation(&self) -> bool {
         true
     }
@@ -312,6 +328,11 @@ trait Surfaces {
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
         Ok(())
     }
+    fn review_scroll_hit(&mut self, _hit: Option<(u64, Rect)>) {}
+    fn permission_scroll_hit(&mut self, _hit: (u64, Rect)) {
+        self.review_scroll_hit(None);
+    }
+    fn editor_draft(&mut self, _draft: &str, _marked: Option<&native::ImeEdit>) {}
     /// Server-clock barrier for input generated before a changed layout.
     fn presentation_time(&mut self) -> ResultOf<Option<u32>> {
         Ok(None)
@@ -337,6 +358,18 @@ trait Surfaces {
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>>;
     fn ui_scale(&self, display: &crate::desktop::MonitorInfo) -> ResultOf<f32> {
         Ok(display.scale_factor as f32)
+    }
+    fn draw_with_annotations(
+        &mut self,
+        update: DrawUpdate<'_>,
+        annotations: Option<&Pixmap>,
+    ) -> ResultOf<()> {
+        if annotations.is_some() {
+            return Err(OverlayError::Unavailable(
+                "Annotation sharing is unavailable".into(),
+            ));
+        }
+        self.draw_update(update)
     }
     fn draw_update(&mut self, update: DrawUpdate<'_>) -> ResultOf<()> {
         let _ = (
@@ -646,6 +679,7 @@ pub enum PillState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewAction {
+    StillExport,
     Move,
     Click {
         button: crate::desktop::MouseButton,
@@ -707,6 +741,7 @@ impl ReviewDetails {
             return target.to_owned();
         }
         match &self.action {
+            ReviewAction::StillExport => "Save screenshot".into(),
             ReviewAction::Move => "Move pointer".into(),
             ReviewAction::Click { count: 2, .. } => "Double click".into(),
             ReviewAction::Click {

@@ -1,9 +1,12 @@
 use deskdive::{
     config::{
-        AppConfig, CredentialsStore, EnvFileStore, ProviderConfig, SecretSource, SecretValue,
+        AppConfig, CredentialsStore, EnvFileStore, ModelEdit, ProviderConfig, SecretSource,
+        SecretValue,
         legacy::to_routing_config,
         migrate::{apply_migration, preview_legacy_toml},
+        persist::{save_model_edit, save_runtime_settings_patch},
     },
+    daemon::RuntimeSettingsPatch,
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
 use std::{fs, process::Command, time::Duration};
@@ -37,6 +40,8 @@ reasoning_effort = "low"
 [profiles.unused]
 adapter = "openai-compat"
 endpoint = "http://localhost:8000/v1"
+timeout_secs = 45
+vision_max_edge = 1568
 
 [verify_roi]
 x = -5
@@ -44,6 +49,81 @@ y = 6
 width = 7
 height = 8
 "#;
+
+#[test]
+fn v1_settings_without_routing_use_all_five_defaults() {
+    for source in [
+        "version = 1",
+        "[ui]\nlocale = 'de'",
+        "[control]\nwake_enabled = false",
+    ] {
+        let app = AppConfig::from_toml_str(source).unwrap();
+        assert_eq!(app.version, Some(1));
+        assert_eq!(app.routing.speech, "disabled".into());
+        assert_eq!(app.routing.brain, "disabled".into());
+        assert_eq!(app.routing.decide, "local".into());
+        assert_eq!(app.routing.motor, "direct".into());
+        assert_eq!(app.routing.verify, "os".into());
+    }
+    assert!(AppConfig::from_toml_str("version = 1\n[routng]").is_err());
+    assert!(AppConfig::from_toml_str("[ui]\nlocle = 'de'").is_err());
+}
+
+#[test]
+fn tray_only_round_trips_with_all_six_kebab_case_anchors() {
+    use deskdive::config::{HudAnchor, HudStyle};
+
+    for (name, anchor) in [
+        ("top-left", HudAnchor::TopLeft),
+        ("top-right", HudAnchor::TopRight),
+        ("middle-left", HudAnchor::MiddleLeft),
+        ("middle-right", HudAnchor::MiddleRight),
+        ("bottom-left", HudAnchor::BottomLeft),
+        ("bottom-right", HudAnchor::BottomRight),
+    ] {
+        let source = format!("[ui]\nhud_style = 'tray-only'\nhud_anchor = '{name}'");
+        let app = AppConfig::from_toml_str(&source).unwrap();
+        assert_eq!(app.ui.hud_style, HudStyle::TrayOnly);
+        assert_eq!(app.ui.hud_anchor, anchor);
+        let saved = toml::to_string(&app).unwrap();
+        assert!(saved.contains("hud_style = \"tray-only\""));
+        assert!(saved.contains(&format!("hud_anchor = \"{name}\"")));
+        assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+    }
+}
+
+#[test]
+fn screenshots_only_v1_preserves_the_directory_across_serialization_and_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let source = "[screenshots]\ndir = 'stills' # local only\n";
+    fs::write(&path, source).unwrap();
+    let mut app = AppConfig::from_file(&path).unwrap();
+    assert_eq!(app.version, Some(1));
+    assert_eq!(app.routing, Default::default());
+    assert_eq!(app.screenshots.dir, Some("stills".into()));
+    let saved = serde_json::to_value(&app).unwrap();
+    assert_eq!(saved.as_object().unwrap().len(), 10);
+    assert_eq!(saved["screenshots"]["dir"], "stills");
+    assert_eq!(
+        AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
+        app
+    );
+    save_runtime_settings_patch(
+        &path,
+        &RuntimeSettingsPatch {
+            motion_trail: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.ui.motion_trail = true;
+    assert_eq!(AppConfig::from_file(&path).unwrap(), app);
+    assert!(fs::read_to_string(&path).unwrap().contains(source));
+    for field in ["dir = ''", "dir = '   '", "path = 'stills'"] {
+        assert!(AppConfig::from_toml_str(&format!("[screenshots]\n{field}")).is_err());
+    }
+}
 
 #[test]
 fn shared_provider_overrides_only_the_model() {
@@ -123,6 +203,9 @@ fn legacy_file_round_trips_without_an_edit() {
     fs::write(&file, LEGACY).unwrap();
     let old = RoutingConfig::from_file(&file).unwrap();
     let app = AppConfig::from_file(&file).unwrap();
+    assert_eq!(app.providers["unused"].timeout_secs, Some(45));
+    assert_eq!(app.providers["unused"].vision_max_edge, Some(1568));
+    assert_eq!(app.routing.decide, "local".into());
     let store = EnvFileStore::new(temp.path().join("missing"));
     let projected = to_routing_config(&app, Some(&store)).unwrap();
     assert_eq!(format!("{old:?}"), format!("{projected:?}"));
@@ -246,6 +329,301 @@ monitor_id = "secondary"
 }
 
 #[test]
+fn intervention_and_pointing_settings_are_independent_and_opt_in() {
+    use deskdive::control::{ControlConfig, UnknownTextFocus};
+    for app in [
+        AppConfig::default(),
+        AppConfig::from_toml_str("version = 1").unwrap(),
+        AppConfig::from_toml_str(LEGACY).unwrap(),
+    ] {
+        let control = ControlConfig::from(&app);
+        assert!(!control.interrupt_on_external_input && !control.conversational_pointing);
+        assert_eq!(control.unknown_text_focus, UnknownTextFocus::Block);
+        assert!(!app.control.wayland_monitor);
+        assert!(!app.control.wayland_input);
+        assert!(!app.control.wayland_restore_token);
+        assert!(!app.ui.share_annotations);
+        assert_eq!(app.screenshots.dir, None);
+        for provider in app.providers.values() {
+            assert!(provider.http_headers.is_empty());
+            assert_eq!(provider.transcription_language, None);
+        }
+    }
+    let app = AppConfig::from_toml_str(
+        "[routing]\n[control]\nconversational_pointing=true\nwayland_restore_token=true",
+    )
+    .unwrap();
+    assert!(ControlConfig::from(&app).conversational_pointing);
+    assert!(app.control.wayland_restore_token);
+    assert!(
+        !app.control.wayland_monitor
+            && !app.control.wayland_input
+            && !app.control.interrupt_on_external_input
+    );
+}
+
+#[test]
+fn public_http_metadata_and_language_survive_resolution_but_not_legacy_projection() {
+    use deskdive::models::{Catalog, RoutePlan, SpeechPlan};
+    let defaults = ProviderConfig::default();
+    assert!(defaults.http_headers.is_empty());
+    assert_eq!(defaults.transcription_language, None);
+    let source = r#"
+        [routing]
+        speech = "voice"
+        [providers.voice]
+        kind = "whisper"
+        model = "whisper-1"
+        transcription_language = "pt-BR"
+        [providers.voice.http_headers]
+        X-Request-ID = "ba635707-1e3e-4981-b238-672e23518024"
+        X-Project = "public-project"
+    "#;
+    let app = AppConfig::from_toml_str(source).unwrap();
+    let SpeechPlan::Remote(route) = RoutePlan::resolve(&app, &Catalog::builtin())
+        .unwrap()
+        .speech
+    else {
+        panic!()
+    };
+    assert_eq!(route.transcription_language.as_deref(), Some("pt-BR"));
+    assert_eq!(route.http_headers, app.providers["voice"].http_headers);
+    assert_eq!(
+        serde_json::to_value(&route.http_headers).unwrap()["x-project"],
+        "public-project"
+    );
+    assert!(!format!("{route:?}").contains("public-project"));
+    assert_eq!(
+        AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
+        app
+    );
+    assert!(to_routing_config(&app, None).is_err());
+    for invalid in ["", " ", "en--US", "en US", "a/b"] {
+        assert!(AppConfig::from_toml_str(&source.replace("pt-BR", invalid)).is_err());
+    }
+}
+
+#[test]
+fn legacy_projection_reports_only_active_provider_options() {
+    for (field, value) in [
+        ("http_headers", "{ X-Project = 'private-project' }"),
+        ("transcription_language", "'pt-BR'"),
+    ] {
+        // The built-in local Decider does not select a provider named "local".
+        let mut app = AppConfig::from_toml_str(&format!(
+            "[providers.local]\nkind = 'whisper'\nmodel = 'whisper-1'\n{field} = {value}"
+        ))
+        .unwrap();
+        to_routing_config(&app, None).unwrap();
+        app.routing.speech = "local".into();
+        let error = to_routing_config(&app, None).unwrap_err().to_string();
+        assert!(error.contains(field));
+        assert!(!error.contains("private-project") && !error.contains("pt-BR"));
+    }
+}
+
+#[test]
+fn provider_edits_and_locale_changes_preserve_headers_language_and_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let source = r#"[routing]
+speech = { provider = 'voice', model = 'whisper-1' } # override
+[providers.other]
+kind = 'whisper'
+model = 'whisper-1'
+[providers.voice]
+kind = 'whisper'
+# recognition
+transcription_language = 'en' # hint
+[providers.voice.http_headers] # public
+# project
+X-Project = 'old' # project id
+X-Remove = 'obsolete'
+[providers.voice.cache]
+cache_prompt = true # cache
+[ui]
+# display language
+locale = 'es'
+[screenshots]
+dir = 'stills' # keep
+"#;
+    fs::write(&path, source).unwrap();
+    let mut expected = AppConfig::from_file(&path).unwrap();
+    let provider = expected.providers.get_mut("voice").unwrap();
+    provider.transcription_language = Some("pt-BR".into());
+    provider.http_headers = toml::from_str("x-project = 'new'\nX-App = 'desk'").unwrap();
+    let saved = save_model_edit(
+        &path,
+        ModelEdit::Edit {
+            original: "voice".into(),
+            name: "voice".into(),
+            provider: provider.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(saved, expected);
+    save_runtime_settings_patch(
+        &path,
+        &RuntimeSettingsPatch {
+            locale: Some(deskdive::i18n::Locale::De),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    expected.ui.locale = Some("de".into());
+    assert_eq!(AppConfig::from_file(&path).unwrap(), expected);
+    let text = fs::read_to_string(&path).unwrap();
+    for line in source.lines().filter(|line| line.contains('#')) {
+        let kept = line
+            .replace("'old'", "\"new\"")
+            .replace("'en'", "\"pt-BR\"");
+        assert!(text.contains(&kept), "lost {line}");
+    }
+}
+
+#[test]
+fn inline_provider_metadata_edits_are_atomic_and_can_clear_both_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let source = r#"[providers.voice]
+kind = 'whisper'
+vision_max_edge = 1_568 # keep
+http_headers = { X-App = 'desk' } # inline
+transcription_language = 'fr'
+"#;
+    fs::write(&path, source).unwrap();
+    let edit = |provider| {
+        save_model_edit(
+            &path,
+            ModelEdit::Edit {
+                original: "voice".into(),
+                name: "voice".into(),
+                provider,
+            },
+        )
+    };
+    let mut provider = AppConfig::from_file(&path).unwrap().providers["voice"].clone();
+    provider.transcription_language = Some("bad/private".into());
+    let err = edit(provider.clone()).unwrap_err();
+    assert!(!format!("{err:?} {err}").contains("private"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+    provider.transcription_language = Some("fr-CA".into());
+    edit(provider.clone()).unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        source.replace("'fr'", "\"fr-CA\"")
+    );
+    provider.transcription_language = None;
+    provider.http_headers = Default::default();
+    edit(provider.clone()).unwrap();
+    assert_eq!(
+        AppConfig::from_file(&path).unwrap().providers["voice"],
+        provider
+    );
+}
+
+#[test]
+fn public_http_headers_reject_collisions_secrets_and_reserved_wire_fields() {
+    use deskdive::config::PublicHttpHeaders;
+    use serde_json::{from_value, json};
+    for name in [
+        "",
+        "not a header",
+        ":authority",
+        "Authorization",
+        "X-Api-Key",
+        "X_API_KEY",
+        "X-Access-Key",
+        "X-Custom-Key",
+        "X-Goog-Api-Key",
+        "Cookie",
+        "Set-Cookie",
+        "X-Session-Token",
+        "Host",
+        "Forwarded",
+        "X-Forwarded-Host",
+        "Content-Length",
+        "Transfer-Encoding",
+        "TE",
+        "Trailer",
+        "Connection",
+        "Keep-Alive",
+        "Proxy-Authorization",
+        "Proxy-Connection",
+        "Upgrade",
+        "Sec-WebSocket-Key",
+    ] {
+        let err = from_value::<PublicHttpHeaders>(json!({(name):"private-value"})).unwrap_err();
+        assert!(!err.to_string().contains("private-value"));
+    }
+    let hex = ["01234567", "89abcdef", "01234567", "89abcdef"].concat();
+    assert!(
+        from_value::<PublicHttpHeaders>(json!({
+            "Ocp-Apim-Subscription-Key": hex
+        }))
+        .is_err()
+    );
+    assert!(from_value::<PublicHttpHeaders>(json!({"X-App":"1","x-app":"2"})).is_err());
+    assert!(serde_json::from_str::<PublicHttpHeaders>(r#"{"X-App":"1","X-App":"2"}"#).is_err());
+    for value in [
+        "a\nb",
+        "a\rb",
+        "a\tb",
+        "a\0b",
+        "a\x7fb",
+        "Bearer hidden",
+        "Basic YTpi",
+        "sk-proj-test",
+    ] {
+        assert!(from_value::<PublicHttpHeaders>(json!({"x-app": value})).is_err());
+    }
+}
+
+#[tokio::test]
+async fn direct_websocket_handshake_carries_auth_but_no_public_http_metadata() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        },
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = ProviderConfig {
+        kind: "gemini".into(),
+        endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
+        api_key_env: Some("CARGO_PKG_NAME".into()),
+        http_headers: toml::from_str("x-project = 'http-only'").unwrap(),
+        ..Default::default()
+    };
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_hdr_async(stream, |req: &Request, res: Response| {
+            assert_eq!(req.headers()["x-goog-api-key"], "deskdive");
+            assert!(!req.headers().contains_key("x-project"));
+            Ok(res)
+        })
+        .await
+        .unwrap();
+        assert!(socket.next().await.unwrap().unwrap().is_text());
+        socket
+            .send(Message::text(r#"{"setupComplete":{}}"#))
+            .await
+            .unwrap();
+    };
+    let store = EnvFileStore::new("unused");
+    let connect = deskdive::models::routing::authenticate_realtime(&provider, &store);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (authenticated, ()) = tokio::join!(connect, server);
+        assert!(authenticated);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
 fn malformed_toml_returns_config_error() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("deskdive.toml");
@@ -254,8 +632,35 @@ fn malformed_toml_returns_config_error() {
 
     assert!(matches!(
         AppConfig::from_file(&file),
-        Err(ModelError::Config(message)) if message == "Invalid configuration TOML"
+        Err(ModelError::Config(message)) if message == "Invalid configuration TOML near line 1"
     ));
+}
+
+#[test]
+fn config_parse_errors_report_only_category_and_one_based_line() {
+    for (source, expected) in [
+        (
+            "# 私密\r\n[ui]\r\nlocale = 'sk-private' !",
+            "Invalid configuration TOML near line 3",
+        ),
+        (
+            "[providers.voice]\nkind = 'whisper'\n# private\ntimeout_secs = 'sk-private'",
+            "Invalid configuration fields near line 4",
+        ),
+        (
+            "[ui]\nhud_style = 'tray_only'",
+            "Invalid configuration fields near line 2",
+        ),
+        (
+            "[ui]\nhud_anchor = 'bottom_right'",
+            "Invalid configuration fields near line 2",
+        ),
+    ] {
+        let ModelError::Config(message) = AppConfig::from_toml_str(source).unwrap_err() else {
+            panic!("expected a configuration error")
+        };
+        assert_eq!(message, expected);
+    }
 }
 
 #[test]
@@ -383,18 +788,16 @@ api_key_env="UNUSED_TEST_KEY"
             .env("HOME", temp.path())
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .env("DESKDIVE_DOCTOR_ALL_ROUTES", if all { "1" } else { "0" })
+            .env_remove("DESKDIVE_DOCTOR_ALL_ROUTES")
+            .args(all.then_some("--all-routes"))
             .output()
             .unwrap();
         assert!(output.status.success());
         let report = String::from_utf8(output.stdout).unwrap();
-        for name in [
-            "nvidia-smi",
-            "engine/dexter",
-            "engine/vlx",
-            "UNUSED_TEST_KEY",
-            "127.0.0.1:1",
-        ] {
+        for name in ["nvidia-smi", "engine/dexter", "engine/vlx"] {
+            assert!(!report.contains(name), "{report}");
+        }
+        for name in ["UNUSED_TEST_KEY", "127.0.0.1:1"] {
             assert_eq!(report.contains(name), all, "{report}");
         }
         assert!(!report.contains("private"));

@@ -264,6 +264,14 @@ impl Responses {
         motor: super::MotorMode,
         vision: media::Vision,
     ) -> Result<Self, ModelError> {
+        let (codec, transport) = Self::wire(profile, key)?;
+        Self::create(codec, transport, profile, motor, vision)
+    }
+
+    pub(in crate::models) fn wire(
+        profile: &ProfileConfig,
+        key: Option<&str>,
+    ) -> Result<(ResponsesCodec, Transport), ModelError> {
         if profile.model_id().is_none() {
             return Err(ModelError::Config(format!(
                 "{} requires a model",
@@ -274,7 +282,7 @@ impl Responses {
         let codec = ResponsesCodec {
             reasoning_effort: profile.reasoning_effort.clone(),
         };
-        Self::create(codec, transport, profile, motor, vision)
+        Ok((codec, transport))
     }
 }
 

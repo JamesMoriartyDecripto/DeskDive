@@ -37,7 +37,9 @@ pub struct IpcWireRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IpcRequest {
+    /// Original v2 wire request, restricted to the six legacy locales.
     Status,
+    /// Keep the daemon's configured locale when the peer supports it.
     StatusCurrent,
     Prompt {
         text: String,
@@ -59,6 +61,14 @@ pub enum IpcRequest {
         update: Update,
         #[serde(default)]
         owner: Option<GrantOwner>,
+    },
+    SubmitCapabilities,
+    SubmitWithOptions {
+        envelope: Envelope,
+        update: Update,
+        #[serde(default)]
+        owner: Option<GrantOwner>,
+        options: crate::host::SubmitOptions,
     },
     Pause,
     Resume,
@@ -116,6 +126,10 @@ pub enum IpcResponse {
     Accepted,
     CommandOutcome(crate::control::CommandOutcome),
     Submitted(crate::host::SubmissionOutcome),
+    SubmitCapabilities {
+        options: bool,
+    },
+    SubmittedWithOptions(crate::host::SubmitReply),
     Planned {
         #[serde(default)]
         observation_id: Option<u64>,
@@ -231,11 +245,11 @@ impl DaemonIpc for LocalIpcClient {
     fn request(&self, request: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
         Box::pin(async move {
             tokio::time::timeout(self.timeout, async {
-                if !matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent) {
+                if !matches!(request, IpcRequest::StatusCurrent) {
                     return self.exchange(request).await;
                 }
                 // Older v2 daemons close the stream on an unknown request variant.
-                match self.exchange(IpcRequest::StatusCurrent).await {
+                match self.exchange(request).await {
                     Err(e)
                         if matches!(
                             e.kind(),
@@ -367,15 +381,13 @@ async fn serve(
             Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         },
     };
-    // The original v2 Status predates Russian locale support.
+    // Keep the original v2 status shape and locale subset for legacy readers.
     let legacy_status_client = matches!(request, IpcRequest::Status);
     let shutdown = matches!(request, IpcRequest::Shutdown);
     let mut response = server.request(request).await;
-    if legacy_status_client
-        && let IpcResponse::Status(status) = &mut response
-        && status.settings.locale == crate::i18n::Locale::Ru
-    {
-        status.settings.locale = crate::i18n::Locale::En;
+    if legacy_status_client && let IpcResponse::Status(status) = &mut response {
+        status.settings.locale = status.settings.legacy_locale();
+        status.still_export = None;
     }
     let result = send(&mut stream, &response, MAX_RESPONSE).await;
     if shutdown && response == IpcResponse::Accepted {

@@ -241,6 +241,16 @@ impl EnvFileStore {
     }
 }
 
+impl ProviderConfig {
+    pub(crate) fn ollama_credential_env(&self) -> Option<&str> {
+        // Only an explicit environment override may shadow a named account.
+        if self.api_key_env.is_some() || self.credential_name.is_some() {
+            return self.api_key_env.as_deref();
+        }
+        crate::models::catalog::ollama_cloud_key(self.endpoint.as_deref()?)
+    }
+}
+
 impl CredentialsStore for EnvFileStore {
     fn resolve(
         &self,
@@ -248,7 +258,9 @@ impl CredentialsStore for EnvFileStore {
     ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
         provider.validate_references()?;
         let profile = provider.profile();
-        let variable = if crate::models::EnginePresetId::from_kind(provider.kind.trim())
+        let variable = if profile.adapter == "ollama" {
+            provider.ollama_credential_env()
+        } else if crate::models::EnginePresetId::from_kind(provider.kind.trim())
             .is_known_local_engine()
         {
             provider.api_key_env.as_deref()

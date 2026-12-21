@@ -1,18 +1,19 @@
 //! Short decisions share the model deadline and cancellation context.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use futures::future::BoxFuture;
 use image::RgbaImage;
 
 use super::{
-    Ctx, ModelError, ProfileConfig, Verdict, WireProtocol,
+    Ctx, GroundingCandidate, ModelError, ProfileConfig, Verdict, WireProtocol,
     brain::{gemini_http, transport},
     exchange::usage::Billing,
     motor::{cancellable, telemetry, vision},
     wire::{decisions, systemone},
 };
 use crate::control::Update;
+use crate::desktop::Observation;
 use serde_json::{Value, json};
 
 pub mod composite;
@@ -105,6 +106,48 @@ pub struct RerankInput {
     pub query: String,
     pub candidates: Vec<String>,
     pub frame: Option<Arc<RgbaImage>>,
+}
+
+impl RerankInput {
+    pub(crate) fn grounded(
+        query: &str,
+        observation: &Observation,
+        options: &[GroundingCandidate],
+    ) -> Self {
+        // Keep distinct labels available for local matching. Describing only
+        // the tied entries could promote a weaker, still-bare label.
+        let mut labels = HashSet::new();
+        let repeated = options
+            .iter()
+            .any(|c| !labels.insert(c.label.trim().to_lowercase()));
+        let mut candidates = Vec::with_capacity(options.len());
+        for (index, candidate) in options.iter().enumerate() {
+            if !repeated {
+                candidates.push(candidate.label.clone());
+                continue;
+            }
+            let id = candidate_id(index);
+            let mut description = format!(
+                "{id} {:?} at normalized full-frame ({}, {})",
+                candidate.label, candidate.point.x, candidate.point.y
+            );
+            if let Some((x, y, w, h)) = candidate
+                .bounds
+                .and_then(|r| crate::frame::frame_roi(observation, r))
+            {
+                let (width, height) = observation.frame.dimensions();
+                description.push_str(&format!(
+                    ", box (x={x}, y={y}, w={w}, h={h}) on {width}x{height} frame"
+                ));
+            }
+            candidates.push(description);
+        }
+        Self {
+            query: query.into(),
+            candidates,
+            frame: Some(observation.frame.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

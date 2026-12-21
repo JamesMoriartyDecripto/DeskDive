@@ -4,9 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
-use super::{
-    Ctx, ModelError, MotorEvent, NormPoint, Observation, Rect, center, valid_point, vision,
-};
+use super::{Ctx, ModelError, MotorEvent, NormPoint, Observation, Rect, center, vision};
 use crate::models::GroundingCandidate;
 
 pub mod cache;
@@ -26,11 +24,58 @@ enum Space {
     Norm1000,
 }
 
+impl Space {
+    fn normalize_axis(
+        self,
+        value: f64,
+        image: u32,
+        crop: u32,
+        source: u32,
+    ) -> Result<f64, ModelError> {
+        if image == 0 || crop == 0 || source == 0 {
+            return Err(invalid());
+        }
+        let limit = match self {
+            Self::Pixel => f64::from(image - 1),
+            Self::Normalized => 1.,
+            Self::Norm1000 => 1000.,
+        };
+        if !(0.0..=limit).contains(&value) {
+            return Err(invalid());
+        }
+        if image == 1 || crop == 1 || source == 1 {
+            return Ok(0.);
+        }
+        if !matches!(self, Self::Pixel) {
+            return Ok(value / limit);
+        }
+        // Undo the PNG resize before mapping the crop's inclusive centers to the source ROI.
+        let crop_span = f64::from(crop - 1);
+        let source_span = f64::from(source - 1);
+        let pixel = (value * crop_span / limit).round();
+        Ok((pixel * source_span / crop_span).round() / source_span)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScopedQuery {
     query: String,
     roi: Rect,
+}
+
+fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    if !a.contains(x, y) || !b.contains(x, y) {
+        return None;
+    }
+    Some(Rect {
+        x,
+        y,
+        width: (a.width - x.abs_diff(a.x)).min(b.width - x.abs_diff(b.x)),
+        height: (a.height - y.abs_diff(a.y)).min(b.height - y.abs_diff(b.y)),
+    })
 }
 
 pub(super) async fn locate(
@@ -45,24 +90,29 @@ pub(super) async fn locate(
         .then(|| serde_json::from_str::<ScopedQuery>(query))
         .transpose()
         .map_err(|_| ModelError::Config("Invalid scoped query".into()))?;
-    let (query, roi) = scoped
-        .as_ref()
-        .map_or((query, obs.bounds), |q| (q.query.as_str(), q.roi));
-    let (x, y, w, h) = crate::frame::frame_roi(obs, roi)
-        .ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?;
-    if query.trim().is_empty() {
+    let query = scoped.as_ref().map_or(query, |q| &q.query).trim();
+    if query.is_empty() {
         return Err(ModelError::Config("Empty grounding query".into()));
     }
+    let roi = if let Some(scope) = &scoped {
+        scope.roi
+    } else if let Some(window) = obs.active_window.as_ref().and_then(|w| w.bounds) {
+        let Some(visible) = intersection(window, obs.bounds) else {
+            return Ok(None);
+        };
+        visible
+    } else {
+        obs.bounds
+    };
+    let (x, y, w, h) = crate::frame::frame_roi(obs, roi)
+        .ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?;
     let viewport = if (w, h) == obs.frame.dimensions() {
         obs.frame.clone()
     } else {
         Arc::new(imageops::crop_imm(&*obs.frame, x, y, w, h).to_image())
     };
-    let query = query.trim();
-    // Include raster shape: equal byte sequences can represent different images.
-    let key = GroundingCacheKey::new(viewport.as_raw(), &format!("{w}x{h}:{query}"), roi);
-    let cached = client.cache.lock().unwrap().lookup(&key, viewport.as_raw());
-    // Keep cached points ROI-relative, including when the enclosing capture moves.
+    let key = GroundingCacheKey::for_view(obs, roi, &viewport, query);
+    // Cached points are ROI-relative. Bounds already use signed desktop coordinates.
     let absolute = |mut point: NormPoint| {
         if roi != obs.bounds {
             point.x = (f64::from(roi.x) - f64::from(obs.bounds.x)
@@ -75,32 +125,32 @@ pub(super) async fn locate(
         point
     };
     let observation_id = obs.observation_id;
-    let CachedGrounding { point, bounds } = if let Some(hit) = cached {
-        hit
-    } else {
-        let (reply, size) = request(ctx, &client.http, viewport.clone(), query).await?;
-        if let Some(options) = reply.get("candidates") {
-            let options = options.as_array().ok_or_else(invalid)?;
-            if options.is_empty() {
-                return Ok(None);
-            }
-            if options.len() > 64 {
-                return Err(invalid());
-            }
-            let default_space = reply
-                .get("space")
-                .filter(|v| !v.is_null())
-                .or_else(|| reply.get("coordinate_space").filter(|v| !v.is_null()));
+    let target = |CachedGrounding { point, bounds }| MotorEvent::Target {
+        observation_id,
+        point: absolute(point),
+        bounds,
+    };
+    if let Some(hit) = client.cache.lock().unwrap().lookup(&key, viewport.as_raw()) {
+        return Ok(Some(target(hit)));
+    }
+
+    let (reply, size) = request(ctx, &client.http, viewport.clone(), query).await?;
+    let (answer, default_space) = if let Some(options) = reply.get("candidates") {
+        let options = options.as_array().ok_or_else(invalid)?;
+        if options.is_empty() || reply.get("found") == Some(&Value::Bool(false)) {
+            return Ok(None);
+        }
+        if options.len() > 64 {
+            return Err(invalid());
+        }
+        let space = coordinate_space(&reply);
+        let [single] = options.as_slice() else {
             let mut candidates = Vec::with_capacity(options.len());
             for candidate in options {
-                let label = candidate["label"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(invalid)?;
                 let (point, bounds) =
-                    parse(candidate, size, roi, default_space)?.ok_or_else(invalid)?;
+                    parse(candidate, size, (w, h), roi, space)?.ok_or_else(invalid)?;
                 candidates.push(GroundingCandidate {
-                    label: label.into(),
+                    label: candidate_label(candidate)?.into(),
                     point: absolute(point),
                     bounds,
                 });
@@ -109,23 +159,22 @@ pub(super) async fn locate(
                 observation_id,
                 candidates,
             }));
-        }
-        let Some((point, bounds)) = parse(&reply, size, roi, None)? else {
-            return Ok(None);
         };
-        let value = CachedGrounding { point, bounds };
-        client
-            .cache
-            .lock()
-            .unwrap()
-            .insert(key, viewport.as_raw(), value);
-        value
+        candidate_label(single)?;
+        (single, space)
+    } else {
+        (&reply, None)
     };
-    Ok(Some(MotorEvent::Target {
-        observation_id,
-        point: absolute(point),
-        bounds,
-    }))
+    let Some((point, bounds)) = parse(answer, size, (w, h), roi, default_space)? else {
+        return Ok(None);
+    };
+    let value = CachedGrounding { point, bounds };
+    client
+        .cache
+        .lock()
+        .unwrap()
+        .insert(key, viewport.as_raw(), value);
+    Ok(Some(target(value)))
 }
 
 async fn request(
@@ -155,9 +204,24 @@ fn invalid() -> ModelError {
     ModelError::Protocol("Invalid grounding coordinates".into())
 }
 
+fn candidate_label(candidate: &Value) -> Result<&str, ModelError> {
+    candidate["label"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(invalid)
+}
+
+fn coordinate_space(reply: &Value) -> Option<&Value> {
+    reply
+        .get("space")
+        .filter(|v| !v.is_null())
+        .or_else(|| reply.get("coordinate_space").filter(|v| !v.is_null()))
+}
+
 fn parse(
     reply: &Value,
     size: (u32, u32),
+    crop: (u32, u32),
     screen: Rect,
     default_space: Option<&Value>,
 ) -> Result<Option<Location>, ModelError> {
@@ -197,12 +261,7 @@ fn parse(
             }
         })
         .transpose()?;
-    let space = match reply
-        .get("space")
-        .filter(|v| !v.is_null())
-        .or_else(|| reply.get("coordinate_space").filter(|v| !v.is_null()))
-        .or(default_space)
-    {
+    let space = match coordinate_space(reply).or(default_space) {
         Some(Value::String(s)) => match s.as_str() {
             "pixel" | "pixels" => Space::Pixel,
             "normalized" => Space::Normalized,
@@ -225,35 +284,11 @@ fn parse(
         },
         _ => return Err(invalid()),
     };
-    let normalize = |x: f64, y: f64| {
-        let point = match space {
-            Space::Pixel => {
-                if size.0 == 0 || size.1 == 0 {
-                    return Err(invalid());
-                }
-                if x > f64::from(size.0 - 1) || y > f64::from(size.1 - 1) {
-                    return Err(invalid());
-                }
-                NormPoint {
-                    x: x / f64::from((size.0 - 1).max(1)),
-                    y: y / f64::from((size.1 - 1).max(1)),
-                }
-            }
-            Space::Norm1000 => {
-                if ![x, y]
-                    .into_iter()
-                    .all(|n| n.is_finite() && (0.0..=1000.0).contains(&n))
-                {
-                    return Err(invalid());
-                }
-                NormPoint {
-                    x: x / 1000.,
-                    y: y / 1000.,
-                }
-            }
-            Space::Normalized => NormPoint { x, y },
-        };
-        valid_point(point).then_some(point).ok_or_else(invalid)
+    let normalize = |x, y| -> Result<NormPoint, ModelError> {
+        Ok(NormPoint {
+            x: space.normalize_axis(x, size.0, crop.0, screen.width)?,
+            y: space.normalize_axis(y, size.1, crop.1, screen.height)?,
+        })
     };
     let rect = bounds
         .map(|[x0, y0, mut x1, mut y1]| {
@@ -276,9 +311,6 @@ fn parse(
             let a = normalize(x0, y0)?;
             let b = normalize(x1, y1)?;
             let axis = |start: f64, end: f64, origin: i32, length: u32| {
-                if length == 0 {
-                    return Err(invalid());
-                }
                 let scale = f64::from(length - 1);
                 let start = (start * scale).round() as u32;
                 let end = (end * scale).round() as u32;
@@ -322,6 +354,7 @@ mod tests {
             parse(
                 &json!({"x": 0, "y": 0, "space": "pixel"}),
                 (0, 100),
+                (100, 100),
                 screen,
                 None
             ),
@@ -330,6 +363,7 @@ mod tests {
         assert!(matches!(
             parse(
                 &json!({"x": 0.5, "y": 0.5, "bounds": [0.1, 0.1, 0.5, 0.5], "space": "normalized"}),
+                (100, 100),
                 (100, 100),
                 Rect { width: 0, ..screen },
                 None,
@@ -370,7 +404,10 @@ mod tests {
             }
             let body = json!({
                 "coordinate_space": "norm1000",
-                "candidates": [{"label": "Save", "x": 500, "y": 800}]
+                "candidates": [
+                    {"label": "Save", "x": 500, "y": 800},
+                    {"label": "Save as", "x": 250, "y": 100}
+                ]
             })
             .to_string();
             let response = format!(
@@ -424,7 +461,7 @@ mod tests {
                 candidates,
             } => {
                 assert_eq!(observation_id, 7);
-                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates.len(), 2);
                 assert_eq!(candidates[0].label, "Save");
                 assert_eq!(candidates[0].point, NormPoint { x: 0.5, y: 0.8 });
             }

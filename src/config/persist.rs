@@ -24,10 +24,12 @@ fn field(
         serde_json::Value::Bool(b) => Value::from(b),
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
-    if let Some(old) = table.get(key).and_then(Item::as_value) {
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
         *new.decor_mut() = old.decor().clone();
+        *old = new;
+    } else {
+        table.insert(key, Item::Value(new));
     }
-    table.insert(key, Item::Value(new));
     Ok(())
 }
 
@@ -140,30 +142,40 @@ fn sync_provider_table(target: &mut dyn TableLike, provider: &ProviderConfig) ->
     let parsed = serialized
         .parse::<DocumentMut>()
         .map_err(|_| io::ErrorKind::InvalidData)?;
-    let src = parsed.as_table();
-    let stale: Vec<String> = target
-        .iter()
-        .map(|(k, _)| k.to_owned())
-        .filter(|k| !src.contains_key(k))
-        .collect();
+    sync_provider_fields(target, parsed.into_table());
+    Ok(())
+}
+
+fn sync_provider_fields(target: &mut dyn TableLike, mut fields: Table) {
+    let mut stale = Vec::new();
+    for (key, old) in target.iter_mut() {
+        // Provider and cache keys are lowercase. PublicHttpHeaders normalizes names
+        // on input, so keep the operator's spelling and comments on matching keys.
+        let Some(next) = fields.remove(&key.get().to_ascii_lowercase()) else {
+            stale.push(key.get().to_owned());
+            continue;
+        };
+        match (old.as_table_like_mut(), next) {
+            (Some(table), Item::Table(nested)) => sync_provider_fields(table, nested),
+            (_, mut next) => {
+                if let (Some(before), Some(after)) = (old.as_value(), next.as_value_mut()) {
+                    if (before.is_str() && before.as_str() == after.as_str())
+                        || (before.is_integer() && before.as_integer() == after.as_integer())
+                    {
+                        continue;
+                    }
+                    *after.decor_mut() = before.decor().clone();
+                }
+                *old = next;
+            }
+        }
+    }
     for key in stale {
         target.remove(&key);
     }
-    for (key, item) in src.iter() {
-        if let Some(new_val) = item.as_value() {
-            let mut cloned = new_val.clone();
-            if let Some(old_val) = target.get(key).and_then(Item::as_value) {
-                if old_val.as_str().is_some() && old_val.as_str() == new_val.as_str() {
-                    continue;
-                }
-                *cloned.decor_mut() = old_val.decor().clone();
-            }
-            target.insert(key, Item::Value(cloned));
-        } else {
-            target.insert(key, item.clone());
-        }
+    for (key, item) in fields {
+        target.insert(&key, item);
     }
-    Ok(())
 }
 
 /// Apply one validated provider or role-binding edit atomically without rewriting

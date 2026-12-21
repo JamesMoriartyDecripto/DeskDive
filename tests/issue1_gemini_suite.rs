@@ -7,9 +7,13 @@ use std::{sync::Arc, time::Duration};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     control::{
-        Action, ControlHandle, ResultMsg, SessionEvent, SessionState, Update, start_control,
+        Action, ControlHandle, ExecutionMode, PauseCause, ResultMsg, SessionEvent, SessionState,
+        Update, start_control,
     },
-    desktop::{MouseButton, NormPoint, Rect},
+    desktop::{
+        DesktopBackend, InputEvent, InputKind, InputSource, MouseButton, NormPoint, Observation,
+        PointerState, Rect,
+    },
     models::{
         Brain, BrainEvent, BrainInput, Ctx, ModelBundle, ModelCapabilities, ModelError,
         NoopDecider, ProfileConfig, Target, aggregate, brain, speech,
@@ -298,8 +302,12 @@ async fn live_only_counts_consecutive_bad_calls_and_stops_before_the_third_corre
     let mut live = Live::open().await;
     live.rejected("key", json!({"chord":"Alt+F4"}), "array")
         .await;
-    live.rejected("click", json!({"target":{"x":0,"y":1}}), "point")
-        .await;
+    live.rejected(
+        "click",
+        json!({"target":{"x":0,"y":1,"query":"Send"}}),
+        "point",
+    )
+    .await;
     assert_eq!(
         live.accepted("key", json!({"chord":["Alt","F4"]}), 1).await,
         Update::Ready(Action::Key {
@@ -1477,6 +1485,308 @@ async fn routed_gemini_text_uploads_first_screenshot_without_pcm() {
         "image/jpeg"
     );
     handle.stop().await.unwrap();
+}
+
+fn f8(pressed: bool) -> InputKind {
+    InputKind::Key {
+        key: "F8".into(),
+        pressed,
+    }
+}
+
+async fn pointing_session(
+    mode: ExecutionMode,
+) -> (
+    Arc<support::Harness>,
+    ControlHandle,
+    Socket,
+    Observation,
+    Value,
+) {
+    let (listener, brain) = adapter().await;
+    let io = Arc::new(support::Harness::default());
+    let mut source = io.observe(Default::default()).await.unwrap();
+    source.pointer = Some(PointerState {
+        point: NormPoint { x: 0.25, y: 0.5 },
+        left: false,
+        right: false,
+        scroll: 0,
+    });
+    io.observations.lock().unwrap().push_back(source.clone());
+    let mut config = support::config();
+    config.conversational_pointing = true;
+    config.interrupt_on_external_input = true;
+    config.execution_mode = mode;
+    let owner = start_control(
+        config,
+        io.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain,
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: ModelCapabilities {
+                brain_video: true,
+                brain_audio_input: true,
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    owner.command("Describe this window".into()).await.unwrap();
+    let (mut ws, _) = handshake(&listener).await;
+    assert!(receive(&mut ws).await["realtimeInput"]["text"].is_string());
+    let clean = receive(&mut ws).await;
+    assert_eq!(clean["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+    // The owner must have consumed the initial upload receipt before F8.
+    let mut events = owner.events().await.unwrap();
+    send(
+        &mut ws,
+        json!({"serverContent":{"outputTranscription":{"text":"ready"}}}),
+    )
+    .await;
+    assert!(
+        matches!(timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap(),
+        SessionEvent::Text(text) if text == "ready")
+    );
+    (io, owner, ws, source, clean)
+}
+
+async fn wait_for_stalled_canvas(io: &support::Harness) {
+    timeout(Duration::from_secs(2), async {
+        while !io.trace.lock().unwrap().contains(&"canvas") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_pointing_canvas_cannot_block_physical_escape() {
+    let (io, owner, _ws, _, _) = pointing_session(ExecutionMode::Standard).await;
+    io.stall_canvas
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    io.physical(f8(true));
+    wait_for_stalled_canvas(&io).await;
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    let status = timeout(Duration::from_millis(100), owner.status())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, SessionState::Paused);
+    assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn physical_f8_delivers_short_and_moving_holds_without_recapturing_or_idle_work() {
+    use std::sync::atomic::Ordering;
+    let (io, owner, mut ws, source, clean) = pointing_session(ExecutionMode::Standard).await;
+    let before = owner.status().await.unwrap();
+    let original = source.frame.as_raw().clone();
+    let captures = io.captures.load(Ordering::Relaxed);
+    let check_mark = |frame: Value, x| {
+        let data = frame["realtimeInput"]["video"]["data"].as_str().unwrap();
+        let image = image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(image.dimensions(), source.frame.dimensions());
+        assert!(image.get_pixel(x, 24)[0] > 120);
+    };
+    io.input.push(InputEvent {
+        source: InputSource::Synthetic,
+        at: Instant::now(),
+        server_time_ms: None,
+        kind: f8(true),
+    });
+    assert_eq!(owner.status().await.unwrap(), before);
+    assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
+    io.physical(f8(true));
+    io.physical(f8(false));
+    check_mark(receive(&mut ws).await, 16);
+    assert_eq!(receive(&mut ws).await, clean);
+
+    io.physical(f8(true));
+    check_mark(receive(&mut ws).await, 16);
+    io.physical(f8(true));
+    // The source spans 640 desktop pixels, with a 64-pixel raster.
+    io.physical(InputKind::Motion { dx: 319.5, dy: 0. });
+    check_mark(receive(&mut ws).await, 47);
+    assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
+    assert_eq!(
+        *io.pointing_cue.lock().unwrap(),
+        Some(NormPoint { x: 0.75, y: 0.5 })
+    );
+    io.physical(f8(false));
+    assert_eq!(receive(&mut ws).await, clean);
+    assert_eq!(owner.status().await.unwrap(), before);
+    assert_eq!(source.frame.as_raw(), &original);
+    assert_eq!(*io.pointing_cue.lock().unwrap(), None);
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
+
+    let paints = io.scenes.lock().unwrap().len();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::time::resume();
+    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    assert_eq!(io.captures.load(Ordering::Relaxed), captures);
+    assert_eq!(io.scenes.lock().unwrap().len(), paints);
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn finishing_a_turn_bounds_a_stalled_pointing_clear() {
+    use std::sync::atomic::Ordering;
+    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    io.physical(f8(true));
+    assert_ne!(receive(&mut ws).await, clean);
+    io.stall_canvas.store(true, Ordering::Relaxed);
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    wait_for_stalled_canvas(&io).await;
+    io.stall_canvas.store(false, Ordering::Relaxed);
+    timeout(Duration::from_millis(100), owner.status())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receive(&mut ws).await, clean);
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn finishing_a_turn_clears_the_held_pointer_on_the_retained_socket() {
+    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    io.physical(f8(true));
+    assert_ne!(receive(&mut ws).await, clean);
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(receive(&mut ws).await, clean);
+    io.physical(InputKind::Motion { dx: 40., dy: 0. });
+    io.physical(f8(false));
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Ready);
+    assert!(io.scenes.lock().unwrap().last().unwrap().shapes.is_empty());
+    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn review_retires_the_hold_and_f8_cannot_change_the_pin_or_approve() {
+    let (io, owner, mut ws, source, clean) = pointing_session(ExecutionMode::StepConfirm).await;
+    let original = source.frame.as_raw().clone();
+    io.physical(f8(true));
+    assert_ne!(receive(&mut ws).await, clean);
+    let mut events = owner.events().await.unwrap();
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[
+            {"id":"review","name":"key","args":{"chord":["Delete"]}}
+        ]}}),
+    )
+    .await;
+    assert_eq!(receive(&mut ws).await, clean);
+    assert!(matches!(
+        timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        SessionEvent::State(SessionState::Reviewing)
+    ));
+    let review = io.last_review();
+    let status = owner.status().await.unwrap();
+    io.physical(f8(false));
+    io.physical(f8(true));
+    io.physical(InputKind::Motion { dx: 40., dy: 0. });
+    io.physical(f8(false));
+    assert_eq!(owner.status().await.unwrap(), status);
+    assert_eq!(io.last_review(), review);
+    assert_eq!(source.frame.as_raw(), &original);
+    assert_eq!(*io.pointing_cue.lock().unwrap(), None);
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn f8_during_actuation_cancels_the_job_revokes_authority_and_releases_inputs() {
+    let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+    let before = owner.status().await.unwrap();
+    io.physical(f8(true));
+    assert_ne!(receive(&mut ws).await, clean);
+    block_action(&io, &mut ws).await;
+    assert_eq!(receive(&mut ws).await, clean);
+    io.physical(f8(false));
+    let bound = io.capabilities().intervention.unwrap().relinquishment_bound;
+    io.physical(f8(true));
+    let after = timeout(bound, owner.status()).await.unwrap().unwrap();
+    assert_eq!(after.state, SessionState::Paused);
+    assert_eq!(after.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert_ne!(after.execution_epoch, before.execution_epoch);
+    assert!(after.grant_owner.is_none());
+    assert!(io.tokens.lock().unwrap()[0].is_cancelled());
+    assert!(io.actuator.try_lock().is_ok());
+    assert!(io.applied.lock().unwrap().is_empty());
+    let trace = io.trace.lock().unwrap().clone();
+    assert!(
+        trace.iter().rposition(|&s| s == "release").unwrap()
+            > trace.iter().position(|&s| s == "holding").unwrap()
+    );
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn external_f8_can_only_interrupt_and_escape_still_stops_a_hold() {
+    for external in [true, false] {
+        let (io, owner, mut ws, _, clean) = pointing_session(ExecutionMode::Standard).await;
+        io.physical(f8(true));
+        assert_ne!(receive(&mut ws).await, clean);
+        let escape = InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        };
+        if external {
+            io.input.push(InputEvent {
+                source: InputSource::ExternalInjected,
+                at: Instant::now(),
+                server_time_ms: None,
+                kind: f8(true),
+            });
+        } else {
+            io.physical(escape.clone());
+        }
+        let status = owner.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Paused);
+        assert_eq!(
+            status.pause_cause,
+            Some(if external {
+                PauseCause::ExternalInput
+            } else {
+                PauseCause::PhysicalTakeover
+            })
+        );
+        io.physical(InputKind::Motion { dx: 24., dy: 0. });
+        io.physical(f8(false));
+        assert_eq!(owner.status().await.unwrap(), status);
+        if external {
+            owner.stop().await.unwrap();
+        } else {
+            io.physical(InputKind::Key {
+                key: "Escape".into(),
+                pressed: false,
+            });
+            io.physical(escape);
+            assert_eq!(
+                owner.status().await.unwrap().state,
+                SessionState::Terminated
+            );
+        }
+    }
 }
 
 async fn wait_listening(handle: &ControlHandle) {
