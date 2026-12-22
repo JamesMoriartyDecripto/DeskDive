@@ -107,6 +107,9 @@ fn chatter(phrase: &str) -> bool {
             | "хорошо"
             | "ладно"
             | "угу"
+            | "grazie"
+            | "grazie mille"
+            | "ciao"
     ) || [
         "i ",
         "we ",

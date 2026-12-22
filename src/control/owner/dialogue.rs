@@ -1517,6 +1517,7 @@ impl Owner {
             self.settle_turn().await;
             return false;
         }
+        let ended = self.status.generation_id;
         // Keep the epoch channel available for local memory reloads between turns.
         if (self.models.capabilities.brain_audio_input || self.config.memory.enabled)
             && self
@@ -1543,6 +1544,12 @@ impl Owner {
             self.repeats.reset();
             self.progress = gate::ProgressGuard::default();
             self.hud_command = None;
+        }
+        // A turn that ends by itself does not replace the phrase being spoken.
+        if let Some(mic) = &mut self.speech
+            && mic.started_in == Some(ended)
+        {
+            mic.started_in = Some(self.status.generation_id);
         }
         self.instant_turn = false;
         self.settle_turn().await;
@@ -1673,6 +1680,7 @@ impl Owner {
                     || self.job.is_some()
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
+                    self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, text, None)
                         .await;
                 } else {
@@ -1706,11 +1714,13 @@ impl Owner {
                     | "停"
                     | "стоп"
                     | "остановись"
+                    | "fermati"
                     | "экстренная остановка" => {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" | "annulla" =>
+                    {
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -1826,7 +1836,12 @@ impl Owner {
             Some(Ok(SpeechEvent::SpeechStarted)) => {
                 self.partial(String::new());
                 self.speech.as_mut().unwrap().check = None;
-                if self.status.state == Running && !self.config.wake_enabled {
+                // Sound alone may be noise. With separate transcription, only
+                // a committed phrase replaces the running turn.
+                if self.status.state == Running
+                    && self.models.capabilities.brain_audio_input
+                    && !self.config.wake_enabled
+                {
                     self.interrupt_speech().await;
                 }
                 if let Some(mic) = &mut self.speech {

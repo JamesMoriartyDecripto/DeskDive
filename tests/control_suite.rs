@@ -2626,7 +2626,7 @@ async fn physical_input_during_local_speech_cleanup_still_takes_over() {
         let (control, audio) = with_stalled_audio(&io, false).await;
         audio.capture.push(Ok(vec![3]));
         until_inputs(&io, 2).await;
-        audio.capture.push(Ok(vec![1]));
+        audio.capture.push(Ok(vec![3]));
         until_logged(&io, "flushing").await;
         tokio::time::advance(Duration::from_millis(50)).await;
         io.physical(kind);
@@ -2840,6 +2840,43 @@ async fn finishing_a_voice_turn_retires_its_generation_before_the_next_utterance
         Ok(ResultMsg::Nack { .. })
     ));
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_a_committed_phrase_replaces_a_running_voice_turn() {
+    // The phrase may be committed during the turn or just after it ends.
+    for ends_first in [false, true] {
+        let io = Arc::new(Harness {
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let control = io.start().await;
+        let mic = io.microphones.lock().unwrap()[0].clone();
+        mic.unbounded_send(vec![3]).unwrap();
+        until_inputs(&io, 2).await;
+        let (turn, events) = io.brains.lock().unwrap()[0].clone();
+        let running = control.status().await.unwrap();
+        mic.unbounded_send(vec![1]).unwrap();
+        for _ in 0..50 {
+            let status = control.status().await.unwrap();
+            assert_eq!(status.state, SessionState::Running);
+            assert_eq!(status.generation_id, running.generation_id);
+        }
+        assert!(!turn.cancellation_token.is_cancelled());
+        if ends_first {
+            events.unbounded_send(BrainEvent::Finished).unwrap();
+            until_state(&control, SessionState::Listening).await;
+        }
+        mic.unbounded_send(vec![3]).unwrap();
+        until_inputs(&io, 4).await;
+        assert!(turn.cancellation_token.is_cancelled());
+        assert_eq!(io.brains.lock().unwrap().len(), 2);
+        assert_eq!(io.microphones.lock().unwrap().len(), 1);
+        control.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6437,7 +6474,7 @@ async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority(
 }
 
 #[tokio::test]
-async fn russian_speech_can_stop_or_pause_review_but_never_approve_it() {
+async fn localized_speech_can_stop_or_pause_review_but_never_approve_it() {
     use SessionState::{Paused, Terminated};
     use deskdive::models::SpeechEvent::{Final, Partial};
 
@@ -6448,6 +6485,8 @@ async fn russian_speech_can_stop_or_pause_review_but_never_approve_it() {
         (Final("отмена".into()), Paused),
         (Partial("ОТМЕНИ".into()), Paused),
         (Final("Отменить!".into()), Paused),
+        (Final("Fermati!".into()), Terminated),
+        (Final("Annulla.".into()), Paused),
     ] {
         let recorder = Recorder::listening(false);
         let control = recorder.start().await;

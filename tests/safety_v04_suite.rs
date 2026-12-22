@@ -660,6 +660,8 @@ async fn russian_commands_chatter_and_destructive_labels_use_unicode_words() {
         Command
     );
     assert_eq!(classify("стопка").await.unwrap(), Uncertain);
+    assert_eq!(classify("Grazie!").await.unwrap(), Ignore);
+    assert_eq!(classify("Grazie, apri Discord").await.unwrap(), Uncertain);
 
     // The disabled route allows everything. The mandatory gate still applies.
     let desktop = Arc::new(Desktop::default());
