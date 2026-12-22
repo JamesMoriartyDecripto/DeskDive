@@ -501,6 +501,9 @@ pub struct ControlConfig {
     pub early_asr_ms: u64,
     pub min_silence_ms: u64,
     pub min_speech_ms: u64,
+    /// A user program that gets each spoken phrase first. Exit status 0 means
+    /// it carried the phrase out and the Brain should not see it.
+    pub voice_command_hook: Option<std::path::PathBuf>,
     pub max_session_micro_usd: Option<u64>,
     pub deadband_px: f64,
     /// Retained for source compatibility. Physical stop always uses 350 ms.
@@ -546,6 +549,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             early_asr_ms: settings.early_asr_ms,
             min_silence_ms: settings.min_silence_ms,
             min_speech_ms: settings.min_speech_ms,
+            voice_command_hook: settings.voice_command_hook.clone(),
             max_session_micro_usd: settings.max_session_micro_usd,
             deadband_px: 6.,
             double_escape_window: DOUBLE_ESCAPE_WINDOW,

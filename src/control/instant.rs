@@ -118,7 +118,7 @@ fn scroll_delta(phrase: &str) -> Option<i32> {
 
 pub(super) fn is_browser(window: Option<&WindowInfo>) -> bool {
     const NAMES: &[&str] = &[
-        "firefox", "chrome", "chromium", "brave", "safari", "vivaldi", "opera",
+        "firefox", "chrome", "chromium", "brave", "safari", "vivaldi", "opera", "zen",
     ];
     const TITLE_EXACT: &[&str] = &[
         "firefox",
@@ -298,6 +298,10 @@ mod tests {
         assert_eq!(parse_browser("下一个标签页", Some(&chrome)), next);
         assert_eq!(parse_browser("Prossima scheda.", Some(&firefox)), next);
         assert_eq!(parse_browser("Prossima scheda.", Some(&editor)), None);
+        let zen = window("zen", "Docs");
+        assert_eq!(parse_browser("next tab", Some(&zen)), next);
+        let zenity = window("zenity", "Docs");
+        assert_eq!(parse_browser("next tab", Some(&zenity)), None);
         assert_eq!(parse_browser("vai avanti", Some(&firefox)), None);
         for text in [
             "previous tab",

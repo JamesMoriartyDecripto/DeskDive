@@ -15,6 +15,7 @@ use crate::models::{
 };
 
 const DEFERRED_LIMIT: usize = 256;
+const VOICE_HOOK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_QUEUED_UPDATES: usize = 8;
 const MAX_TOTAL_QUEUED: usize = 32;
 const MAX_PENDING_FEEDBACK: usize = 64;
@@ -560,6 +561,28 @@ impl ControlHandle {
             || (origin == CommandOrigin::CommittedSpeech && dictation(text).is_some())
             || instant::parse(text).is_some()
             || browser_candidate(text)
+    }
+}
+
+/// The phrase is one argument, never shell text. A hook that fails or takes too
+/// long leaves the phrase to the Brain.
+async fn run_voice_hook(hook: &std::path::Path, phrase: &str) -> bool {
+    let run = tokio::process::Command::new(hook)
+        .arg(phrase)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(VOICE_HOOK_TIMEOUT, run).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(error)) => {
+            tracing::warn!("Voice command hook could not start: {error}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("Voice command hook timed out");
+            false
+        }
     }
 }
 
@@ -1621,6 +1644,13 @@ impl Owner {
         let mut ctx = self.context(token.clone());
         ctx.command_origin = Some(CommandOrigin::CommittedSpeech);
         let origin = self.proposal_origin();
+        // The hook acts on the desktop, so it needs the authority a spoken
+        // command would have.
+        let hook = self.config.voice_command_hook.clone().filter(|_| {
+            self.config.execution_mode == ExecutionMode::Standard
+                && self.authority.is_active()
+                && (self.voice_grant.is_some() || self.authority.current_owner().is_none())
+        });
         let mic = self.speech.as_mut().unwrap();
         let deadline = ctx.deadline;
         let decision = self.models.decider.addressability_with_context(
@@ -1637,6 +1667,11 @@ impl Owner {
                     AddressabilityVerdict::Command | AddressabilityVerdict::Uncertain
                 ))
             );
+            let handled = match hook {
+                Some(hook) if accepted => run_voice_hook(&hook, &command_text).await,
+                _ => false,
+            };
+            let accepted = accepted && !handled;
             VoiceInput::Decided {
                 origin,
                 text: command_text,

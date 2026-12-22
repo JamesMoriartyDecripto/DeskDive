@@ -2879,6 +2879,43 @@ async fn only_a_committed_phrase_replaces_a_running_voice_turn() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_voice_hook_takes_only_the_phrases_it_handles() {
+    // `false` declines the phrase and `true` handles it.
+    for (hook, reaches_brain) in [
+        ("/usr/bin/false", true),
+        ("/missing/hook", true),
+        ("/usr/bin/true", false),
+    ] {
+        let io = Arc::new(Harness {
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let control = io
+            .start_with_config(ControlConfig {
+                voice_command_hook: Some(hook.into()),
+                ..config()
+            })
+            .await;
+        io.microphones.lock().unwrap()[0]
+            .unbounded_send(vec![3])
+            .unwrap();
+        if reaches_brain {
+            until_inputs(&io, 2).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(io.brain_inputs.lock().unwrap().is_empty());
+            let state = control.status().await.unwrap().state;
+            assert_eq!(state, SessionState::Listening);
+        }
+        control.stop().await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_turn_deadline_limits_work_but_not_the_spoken_reply() {
     for speaks in [false, true] {

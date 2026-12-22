@@ -364,6 +364,8 @@ pub struct ControlSettings {
     pub x11_repeat_key_gap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_eot: Option<SpeechEotConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_command_hook: Option<PathBuf>,
 }
 
 impl Default for ControlSettings {
@@ -389,6 +391,7 @@ impl Default for ControlSettings {
             action_block_enabled: false,
             x11_repeat_key_gap_ms: None,
             speech_eot: None,
+            voice_command_hook: None,
         }
     }
 }
@@ -920,6 +923,14 @@ impl AppConfig {
             || self.control.min_speech_ms == 0
         {
             return Err(invalid("Invalid wake words or speech timing"));
+        }
+        if self
+            .control
+            .voice_command_hook
+            .as_deref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(invalid("voice_command_hook must be an absolute path"));
         }
         if self.recording.max_disk_mb == Some(0)
             || self.recording.output_dir.as_deref().is_some_and(|dir| {
