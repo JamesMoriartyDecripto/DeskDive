@@ -33,6 +33,7 @@ struct Monitor {
     scale: f64,
     transform: u8,
     disabled: Option<bool>,
+    focused: Option<bool>,
 }
 
 impl Monitor {
@@ -74,6 +75,14 @@ pub(super) fn monitors() -> Option<Vec<WaylandMonitor>> {
         monitor.info.primary = false;
     }
     Some(monitors)
+}
+
+/// The display with keyboard focus, also when its workspace has no window.
+pub(super) fn focused_monitor() -> Option<String> {
+    query::<Vec<Monitor>>("monitors")?
+        .into_iter()
+        .find(|m| m.focused == Some(true))
+        .map(|m| m.name)
 }
 
 #[derive(Deserialize)]

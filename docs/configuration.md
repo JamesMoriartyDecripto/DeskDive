@@ -85,6 +85,7 @@ Under `[control]`:
   - `"standard"` (default): balanced human-readable motion.
   - `"calm"`: adds a `300 ms` pre-click guard; any user pointer movement past the guard threshold (`3 px` observed on 2x macOS M4) cancels the click cleanly.
 - `unknown_text_focus`: `"block"` (default) or `"confirm"`. On macOS, `"confirm"` allows a named single-operation approval prompt only when both accessibility queries return `kAXErrorNoValue` (`-25212`) for the same stable foreground application and window. Secure input, secure fields, and query errors always block.
+- `monitor_id`: optional display to capture and control, for example `"eDP-1"`. Without it, DeskDive captures all displays in one image. `"focused"` captures only the display that has keyboard focus and follows it from one display to another (Hyprland on native Wayland only).
 - `voice_command_hook`: optional absolute path to your own program. In `standard` mode it receives each spoken phrase as its only argument, before the Brain. Exit status `0` means it carried the phrase out. Any other status, or 3 seconds without an answer, sends the phrase to the Brain. The program runs with your permissions and without a confirmation card.
 - `interrupt_on_external_input`: `false` by default. When enabled, external injected input may pause or trigger double-Escape, never approve confirmations, send F8 pointing, or restore monitor health.
 - `wayland_monitor`: `false` by default. Enables opt-in read-only evdev monitoring for physical interruption tracking on Linux Wayland.

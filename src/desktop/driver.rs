@@ -47,6 +47,12 @@ struct Slot {
 pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn core(&self) -> &DesktopCore;
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
+    /// Name of the display with keyboard focus, for `FOCUSED_MONITOR`.
+    fn focused_monitor(&self) -> Result<String, DesktopError> {
+        Err(DesktopError::Unavailable(
+            "monitor_id \"focused\" needs Hyprland on native Wayland".into(),
+        ))
+    }
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError>;
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError>;
@@ -206,9 +212,13 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
 
 fn observe_inner(
     driver: &impl Driver,
-    request: CaptureRequest,
+    mut request: CaptureRequest,
     publish: bool,
 ) -> Result<Observation, DesktopError> {
+    // Resolve once: the frame, its bounds and its metadata name one display.
+    if request.monitor_id.as_deref() == Some(super::FOCUSED_MONITOR) {
+        request.monitor_id = Some(driver.focused_monitor()?);
+    }
     let monitors = driver.monitors()?;
     let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));

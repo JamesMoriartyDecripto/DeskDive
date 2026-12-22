@@ -1792,6 +1792,13 @@ impl Driver for CaptureDriver {
         }
     }
 
+    fn focused_monitor(&self) -> Result<String, DesktopError> {
+        hyprland::detected()
+            .then(hyprland::focused_monitor)
+            .flatten()
+            .ok_or_else(|| DesktopError::Unavailable("focused Hyprland monitor unavailable".into()))
+    }
+
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
         // Hyprland reads focus from hyprctl, niri from its IPC. Other
         // compositors keep the honest None.

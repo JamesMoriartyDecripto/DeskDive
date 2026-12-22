@@ -198,9 +198,13 @@ pub trait DesktopBackend: Send + Sync {
     }
 }
 
+/// Reserved `monitor_id`: follow keyboard focus from one display to another.
+pub const FOCUSED_MONITOR: &str = "focused";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRequest {
-    /// None selects the virtual desktop.
+    /// None selects the virtual desktop. `FOCUSED_MONITOR` selects the display
+    /// that has keyboard focus when the capture starts.
     pub monitor_id: Option<String>,
     /// Maximum output (width, height) in pixels, preserving aspect ratio.
     pub max_size: Option<(u32, u32)>,
