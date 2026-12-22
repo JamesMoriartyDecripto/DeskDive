@@ -566,22 +566,7 @@ impl ControlHandle {
 // Only these local phrases need foreground evidence before we know whether
 // a Brain is required. The actual shortcut still comes from parse_browser.
 fn browser_candidate(text: &str) -> bool {
-    if text.trim().chars().count() > 80 {
-        return false;
-    }
-    let phrase = text
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let phrase = phrase.trim_end_matches(['.', '!', '。', '！']);
-    matches!(phrase, "next tab" | "下一个标签页")
-        || matches!(phrase, "previous tab" | "prev tab" | "上一个标签页")
-        || matches!(phrase, "select all" | "全选")
-        || matches!(phrase, "reload" | "refresh" | "刷新" | "刷新页面")
-        || matches!(phrase, "back" | "go back" | "后退" | "返回上一页")
-        || matches!(phrase, "forward" | "go forward" | "前进")
-        || matches!(phrase, "find" | "查找" | "页内查找")
+    instant::browser_chord(text).is_some()
 }
 
 struct RememberIntent<'a>(&'a str);

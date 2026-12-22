@@ -34,7 +34,16 @@ pub(super) fn parse(text: &str) -> Option<Update> {
 }
 
 pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> Option<Update> {
-    if text.trim().chars().count() > 80 || !is_browser(active_window) {
+    if !is_browser(active_window) {
+        return None;
+    }
+    let chord = browser_chord(text)?;
+    Some(Update::Ready(Action::Key { chord }))
+}
+
+/// The shortcut an exact browser phrase stands for, before checking focus.
+pub(super) fn browser_chord(text: &str) -> Option<Vec<String>> {
+    if text.trim().chars().count() > 80 {
         return None;
     }
     let phrase = text
@@ -44,17 +53,21 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
         .join(" ");
     let (modifier, back, forward) = crate::desktop::BROWSER_SHORTCUTS;
     let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '。', '！']) {
-        "next tab" | "下一个标签页" => &["Ctrl", "Tab"],
-        "previous tab" | "prev tab" | "上一个标签页" => &["Ctrl", "Shift", "Tab"],
-        "select all" | "全选" => &[modifier, "a"],
-        "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" => &[modifier, "r"],
-        "back" | "go back" | "后退" | "返回上一页" => &back,
-        "forward" | "go forward" | "前进" => &forward,
-        "find" | "查找" | "页内查找" => &[modifier, "f"],
+        "next tab" | "下一个标签页" | "prossima scheda" | "scheda successiva" => {
+            &["Ctrl", "Tab"]
+        }
+        "previous tab" | "prev tab" | "上一个标签页" | "scheda precedente" => {
+            &["Ctrl", "Shift", "Tab"]
+        }
+        "select all" | "全选" | "seleziona tutto" => &[modifier, "a"],
+        "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" | "ricarica"
+        | "ricarica la pagina" => &[modifier, "r"],
+        "back" | "go back" | "后退" | "返回上一页" | "indietro" | "torna indietro" => &back,
+        "forward" | "go forward" | "前进" | "pagina avanti" => &forward,
+        "find" | "查找" | "页内查找" | "cerca nella pagina" => &[modifier, "f"],
         _ => return None,
     };
-    let chord = keys.iter().map(|key| (*key).to_owned()).collect();
-    Some(Update::Ready(Action::Key { chord }))
+    Some(keys.iter().map(|key| (*key).to_owned()).collect())
 }
 
 fn open_url(target: &str) -> Option<Update> {
@@ -73,17 +86,25 @@ fn scroll_delta(phrase: &str) -> Option<i32> {
     // The desktop backends use positive for up (X11 button 4) and negative
     // for down (X11 button 5).
     match phrase {
-        "scroll up" | "向上滚" => Some(3),
-        "scroll down" | "向下滚" => Some(-3),
-        "page up" => Some(8),
-        "page down" => Some(-8),
+        "scroll up" | "向上滚" | "scorri su" | "scorri in alto" | "scorri verso l'alto" => {
+            Some(3)
+        }
+        "scroll down" | "向下滚" | "scorri giù" | "scorri in basso" | "scorri verso il basso" => {
+            Some(-3)
+        }
+        "page up" | "pagina su" => Some(8),
+        "page down" | "pagina giù" => Some(-8),
         _ => {
-            let (direction, count) = phrase.strip_prefix("scroll ")?.split_once(' ')?;
+            let (direction, count) = phrase
+                .strip_prefix("scroll ")
+                .or_else(|| phrase.strip_prefix("scorri "))?
+                .split_once(' ')?;
             let sign = match direction {
-                "up" => 1,
-                "down" => -1,
+                "up" | "su" => 1,
+                "down" | "giù" => -1,
                 _ => return None,
             };
+            let count = count.strip_prefix("di ").unwrap_or(count);
             if !count.bytes().all(|c| c.is_ascii_digit()) {
                 return None;
             }
@@ -179,6 +200,11 @@ mod tests {
             ("向下滚", -3),
             ("scroll down 25", -20),
             ("page down", -8),
+            ("Scorri su.", 3),
+            ("Scorri giù.", -3),
+            ("Scorri verso il basso.", -3),
+            ("Scorri giù di 5.", -5),
+            ("Pagina giù.", -8),
         ] {
             assert_eq!(
                 parse(text),
@@ -207,6 +233,9 @@ mod tests {
             "scroll down 0",
             "scroll up -5",
             "scroll down 3 pages",
+            "scorri giù di 5 pagine",
+            "scorri giù e clicca",
+            "vai avanti",
             "click here",
             "type hello",
             "again",
@@ -267,7 +296,15 @@ mod tests {
         );
         assert_eq!(parse_browser("next tab", Some(&firefox)), next);
         assert_eq!(parse_browser("下一个标签页", Some(&chrome)), next);
-        for text in ["previous tab", "prev tab", "上一个标签页"] {
+        assert_eq!(parse_browser("Prossima scheda.", Some(&firefox)), next);
+        assert_eq!(parse_browser("Prossima scheda.", Some(&editor)), None);
+        assert_eq!(parse_browser("vai avanti", Some(&firefox)), None);
+        for text in [
+            "previous tab",
+            "prev tab",
+            "上一个标签页",
+            "scheda precedente",
+        ] {
             assert_eq!(parse_browser(text, Some(&safari)), previous);
         }
         assert_eq!(parse_browser("next tab", Some(&editor)), None);
