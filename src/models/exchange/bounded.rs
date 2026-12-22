@@ -401,6 +401,9 @@ impl<C: Codec> Client<C> {
         if spoken.is_empty() {
             return Ok(());
         }
+        // End the written line now: line-buffered readers (the journal) would
+        // otherwise hold the reply until the voice finishes and the state changes.
+        events.emit(BrainEvent::TextDelta("\n".into())).await?;
         let request = self.config.transport.post("/audio/speech").json(&serde_json::json!({
             "model": voice.model,
             "voice": voice.voice,
