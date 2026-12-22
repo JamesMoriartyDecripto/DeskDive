@@ -2879,6 +2879,43 @@ async fn only_a_committed_phrase_replaces_a_running_voice_turn() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_turn_deadline_limits_work_but_not_the_spoken_reply() {
+    for speaks in [false, true] {
+        let io = Arc::new(Harness {
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let control = io.start().await;
+        io.microphones.lock().unwrap()[0]
+            .unbounded_send(vec![3])
+            .unwrap();
+        until_inputs(&io, 2).await;
+        let (turn, events) = io.brains.lock().unwrap()[0].clone();
+        if speaks {
+            events.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
+            until_logged(&io, "play").await;
+        }
+        tokio::time::advance(config().model_timeout + Duration::from_secs(5)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let state = control.status().await.unwrap().state;
+        if !speaks {
+            assert_eq!(state, SessionState::Paused);
+            continue;
+        }
+        assert_eq!(state, SessionState::Running);
+        assert!(turn.deadline > tokio::time::Instant::now());
+        events.unbounded_send(BrainEvent::Finished).unwrap();
+        until_state(&control, SessionState::Listening).await;
+        control.stop().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_command_supersedes_in_flight_and_queued_work_from_other_handles() {
     let io = Arc::new(Harness::default());

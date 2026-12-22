@@ -936,9 +936,12 @@ impl Owner {
 
     fn stream_context(&self, deadline: Instant) -> Ctx {
         let mut ctx = self.context(CancellationToken::new());
-        if self.models.capabilities.brain_audio_input || self.config.memory.enabled {
-            // The transport takes a fixed Instant. For retained streams only the
-            // owner can enforce the renewable turn deadline, so park that timer
+        if self.models.capabilities.brain_audio_input
+            || self.config.memory.enabled
+            || self.audio.is_some()
+        {
+            // The transport takes a fixed Instant. For retained or spoken streams
+            // only the owner can enforce the turn deadline, so park that timer
             // beyond the session lifetime. Dropping either stream cancels it.
             ctx.deadline = Instant::now() + Duration::from_secs(u32::MAX.into());
         } else {
@@ -1317,7 +1320,11 @@ impl Owner {
                     self.deferred_withdrawn();
                     return;
                 }
-                if let Some(brain) = &self.dialogue {
+                if let Some(brain) = &mut self.dialogue {
+                    // Work after spoken audio is limited again.
+                    brain
+                        .deadline
+                        .get_or_insert_with(|| Instant::now() + self.brain_timeout);
                     brain.bind_turn(&mut envelope, &self.status);
                 }
                 if matches!(update, Update::Cancelled(_))
@@ -1346,6 +1353,12 @@ impl Owner {
             BrainEvent::Audio(pcm) => {
                 if self.audio.is_none() {
                     return;
+                }
+                // The deadline limits work, not reading the reply aloud.
+                if !self.models.capabilities.brain_audio_input
+                    && let Some(brain) = &mut self.dialogue
+                {
+                    brain.deadline = None;
                 }
                 let queued_samples: usize = self.audio_queue.iter().map(|(_, pcm)| pcm.len()).sum();
                 if self.audio_queue.len() >= MAX_AUDIO_CHUNKS
