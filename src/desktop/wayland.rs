@@ -1634,13 +1634,10 @@ impl Driver for WaylandDesktop {
         input.lock().unwrap().key(key, pressed)
     }
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        let Some(input) = self.input.clone() else {
+        let Some(input) = &self.input else {
             return Err(unavailable());
         };
-        let text = text.to_owned();
-        tokio::task::spawn_blocking(move || input.lock().unwrap().type_text(&text))
-            .await
-            .map_err(|error| DesktopError::Backend(format!("Wayland input task: {error}")))?
+        input::type_text(input, text).await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         if self.capabilities.physical_input_monitoring {
@@ -2563,6 +2560,54 @@ mod tests {
         assert!(caps.capture);
         assert!(!caps.input_injection && !caps.physical_input_monitoring);
         assert!(!caps.capture_exclusion);
+    }
+
+    /// Manual typing probe against a real compositor; never runs in CI.
+    /// Types DD_TYPE_TEXT into the focused window through the Driver. With
+    /// DD_TYPE_TIMEOUT_MS the call is dropped after that long, as a takeover
+    /// drops it, and the probe waits so any keys still sent after the drop land.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "types into the focused window of the live Wayland session"]
+    async fn typing_probe() {
+        let text = std::env::var("DD_TYPE_TEXT").unwrap_or_else(|_| "hello".into());
+        let desktop = tokio::task::spawn_blocking(WaylandDesktop::new)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(desktop.caps().input_injection, "set DESKDIVE_WAYLAND_INPUT=1");
+        let started = Instant::now();
+        match std::env::var("DD_TYPE_TIMEOUT_MS").ok().and_then(|ms| ms.parse().ok()) {
+            Some(ms) => {
+                let dropped =
+                    tokio::time::timeout(Duration::from_millis(ms), desktop.type_text(&text))
+                        .await
+                        .is_err();
+                println!("PROBE dropped={dropped} at {}ms", started.elapsed().as_millis());
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            None => {
+                // Segments split on '§' run in one session, as an agent's actions do;
+                // "key:a+b" presses a chord, anything else is typed.
+                for segment in text.split('§') {
+                    let result = match segment.strip_prefix("key:") {
+                        Some(chord) => {
+                            let keys: Vec<&str> = chord.split('+').collect();
+                            let mut result = Ok(());
+                            for key in &keys {
+                                result = result.and(desktop.key(key, true));
+                            }
+                            for key in keys.iter().rev() {
+                                result = result.and(desktop.key(key, false));
+                            }
+                            result
+                        }
+                        None => desktop.type_text(segment).await,
+                    };
+                    println!("PROBE {segment:?} -> {result:?} at {}ms", started.elapsed().as_millis());
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
     }
 }
 

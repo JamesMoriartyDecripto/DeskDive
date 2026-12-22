@@ -4,14 +4,17 @@
 //! to desktop clients. Physical takeover comes from the evdev monitor in the
 //! parent module; injection alone never claims a healthy physical monitor.
 //!
-//! The keymap is a small generated XKB text keymap. Every distinct keysym gets
-//! a logical evdev code starting at 1, matching the wtype technique, so
-//! arbitrary Unicode characters do not depend on the user's keyboard layout.
+//! The keymap is a small generated XKB text keymap, as wtype does, so arbitrary
+//! Unicode characters do not depend on the user's keyboard layout. Named keys
+//! sit on their real evdev codes. Characters take only printable key codes,
+//! because clients act on some codes whatever the keysym: Chromium deletes on
+//! KEY_BACKSPACE, reloads on KEY_F5 and closes the window on KEY_CLOSE.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use wayland_client::{
@@ -89,10 +92,18 @@ use wire::virtual_pointer::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerMa
 use wire::virtual_pointer::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
-const MAX_SLOTS: usize = 240;
+/// Evdev codes of the printable keys, the only codes a character may use.
+/// Their count bounds the distinct characters in one keymap.
+const CHAR_CODES: [u32; 49] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, // 1 to =
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, // q to ]
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, // a to `
+    43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, // \ to /
+    57, 86, // space, 102nd
+];
 const POINTER_EXTENT: u32 = 100_000;
 const WHEEL_STEP: f64 = 15.0;
-const TEXT_KEY_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+const TEXT_KEY_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
 
 pub(crate) fn enabled() -> bool {
     parse_enabled(std::env::var("DESKDIVE_WAYLAND_INPUT").ok().as_deref())
@@ -156,10 +167,11 @@ pub(crate) struct WaylandInput {
     queue: EventQueue<InputState>,
     state: InputState,
     pointer: ZwlrVirtualPointerV1,
+    keyboard_manager: ZwpVirtualKeyboardManagerV1,
     keyboard: ZwpVirtualKeyboardV1,
-    _seat: WlSeat,
+    seat: WlSeat,
+    /// Characters in the current keymap; the one at index i is on CHAR_CODES[i].
     slots: Vec<u32>,
-    slot_index: HashMap<u32, u32>,
     held_keys: HashSet<u32>,
     mods: u32,
     keymap_uploaded: bool,
@@ -173,6 +185,10 @@ impl WaylandInput {
     pub(crate) fn connect() -> Result<Self, DesktopError> {
         let conn = Connection::connect_to_env()
             .map_err(|error| DesktopError::Unavailable(format!("Wayland input: {error}")))?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, DesktopError> {
         let mut queue = conn.new_event_queue::<InputState>();
         let qh = queue.handle();
         let registry = conn.display().get_registry(&qh, ());
@@ -226,10 +242,10 @@ impl WaylandInput {
             queue,
             state,
             pointer,
+            keyboard_manager,
             keyboard,
-            _seat: seat,
+            seat,
             slots: Vec::new(),
-            slot_index: HashMap::new(),
             held_keys: HashSet::new(),
             mods: 0,
             keymap_uploaded: false,
@@ -259,11 +275,20 @@ impl WaylandInput {
         if self.keymap_uploaded {
             return Ok(());
         }
-        self.upload_keymap()
+        self.install_keymap(self.slots.clone())
     }
 
-    fn upload_keymap(&mut self) -> Result<(), DesktopError> {
-        let text = keymap_text(&self.slots);
+    /// Hyprland applies only the first keymap a virtual keyboard receives, so
+    /// every later keymap goes to a fresh keyboard, as wtype does per run.
+    /// The slots are committed only once the keymap is sent.
+    fn install_keymap(&mut self, slots: Vec<u32>) -> Result<(), DesktopError> {
+        // A held key belongs to the current keyboard and must be released there.
+        if self.keymap_uploaded && !self.held_keys.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "cannot replace the Wayland keymap while a key is held".into(),
+            ));
+        }
+        let text = keymap_text(&slots);
         let bytes = text.as_bytes();
         // SAFETY: a valid nul-terminated name is passed and a non-negative result
         // is a fresh descriptor owned exclusively by this File.
@@ -280,6 +305,12 @@ impl WaylandInput {
             .map_err(|error| DesktopError::Backend(format!("Wayland input keymap: {error}")))?;
         let size = u32::try_from(bytes.len())
             .map_err(|_| DesktopError::Backend("Wayland input keymap too large".into()))?;
+        if self.keymap_uploaded {
+            let fresh =
+                self.keyboard_manager
+                    .create_virtual_keyboard(&self.seat, &self.queue.handle(), ());
+            std::mem::replace(&mut self.keyboard, fresh).destroy();
+        }
         self.keyboard
             .keymap(KEYMAP_FORMAT_XKB_V1, file.as_fd(), size);
         self.queue
@@ -287,26 +318,33 @@ impl WaylandInput {
             .map_err(|error| DesktopError::Backend(format!("Wayland input keymap: {error}")))?;
         drop(file);
         self.keymap_uploaded = true;
-        // Installing a keymap resets the compositor keyboard state.
+        self.slots = slots;
+        // A fresh keyboard starts with no modifiers held.
         self.keyboard.modifiers(self.mods, 0, 0, 0);
         self.flush()
     }
 
+    fn code(&self, sym: u32) -> Option<u32> {
+        named_code(sym).or_else(|| {
+            let index = self.slots.iter().position(|&slot| slot == sym)?;
+            Some(CHAR_CODES[index])
+        })
+    }
+
     fn allocate_symbol(&mut self, sym: u32) -> Result<u32, DesktopError> {
-        if let Some(&code) = self.slot_index.get(&sym) {
+        if let Some(code) = self.code(sym) {
+            self.ensure_keymap()?;
             return Ok(code);
         }
-        if self.slots.len() >= MAX_SLOTS {
-            return Err(DesktopError::InvalidInput(
-                "too many distinct keysyms for the virtual keyboard".into(),
-            ));
-        }
         keysym_name(sym).ok_or_else(|| DesktopError::InvalidInput(format!("keysym {sym:#x}")))?;
-        let code = self.slots.len() as u32 + 1;
-        self.slots.push(sym);
-        self.slot_index.insert(sym, code);
-        self.upload_keymap()?;
-        Ok(code)
+        let mut slots = if self.slots.len() < CHAR_CODES.len() {
+            self.slots.clone()
+        } else {
+            Vec::new()
+        };
+        slots.push(sym);
+        self.install_keymap(slots)?;
+        Ok(CHAR_CODES[self.slots.len() - 1])
     }
 
     pub(crate) fn move_absolute(
@@ -398,73 +436,71 @@ impl WaylandInput {
         self.flush()
     }
 
-    /// Synchronous by design; the Driver runs it on a blocking thread.
-    pub(crate) fn type_text(&mut self, text: &str) -> Result<(), DesktopError> {
-        let chars: Vec<char> = text.chars().collect();
-        let mut start = 0;
-        while start < chars.len() {
-            let mut end = start;
-            let mut unique = HashSet::new();
-            while end < chars.len() {
-                let sym = char_symbol(chars[end]);
-                if !unique.contains(&sym) && unique.len() >= MAX_SLOTS {
-                    break;
-                }
-                unique.insert(sym);
-                end += 1;
-            }
-            self.prepare_chunk(&unique)?;
-            for ch in &chars[start..end] {
-                let sym = char_symbol(*ch);
-                let code = *self
-                    .slot_index
-                    .get(&sym)
-                    .ok_or_else(|| DesktopError::InvalidInput(format!("keysym {sym:#x}")))?;
-                self.send_key_code(code, true)?;
-                self.held_keys.insert(code);
-                std::thread::sleep(TEXT_KEY_PAUSE);
-                self.send_key_code(code, false)?;
-                self.held_keys.remove(&code);
-                std::thread::sleep(TEXT_KEY_PAUSE);
-            }
-            start = end;
-        }
-        Ok(())
+    /// Press and release in one flush, so no text key outlives the call.
+    fn tap(&mut self, sym: u32) -> Result<(), DesktopError> {
+        let code = self
+            .code(sym)
+            .ok_or_else(|| DesktopError::InvalidInput(format!("keysym {sym:#x}")))?;
+        let time = self.time_ms();
+        self.keyboard.key(time, code, 1);
+        self.keyboard.key(time, code, 0);
+        self.flush()
     }
 
-    fn prepare_chunk(&mut self, symbols: &HashSet<u32>) -> Result<(), DesktopError> {
+    /// `symbols` are distinct characters, at most CHAR_CODES.len() of them.
+    fn prepare_chunk(&mut self, symbols: &[u32]) -> Result<(), DesktopError> {
         for &sym in symbols {
             keysym_name(sym)
                 .ok_or_else(|| DesktopError::InvalidInput(format!("keysym {sym:#x}")))?;
         }
         let needed = symbols
             .iter()
-            .filter(|sym| !self.slot_index.contains_key(sym))
+            .filter(|sym| !self.slots.contains(sym))
             .count();
-        if self.slots.len() + needed > MAX_SLOTS {
-            if !self.held_keys.is_empty() {
-                return Err(DesktopError::InvalidInput(
-                    "cannot replace the Wayland keymap while a key is held".into(),
-                ));
-            }
-            self.slots.clear();
-            self.slot_index.clear();
-            self.upload_keymap()?;
+        if needed == 0 {
+            return self.ensure_keymap();
         }
-        let added = symbols.iter().any(|sym| !self.slot_index.contains_key(sym));
-        if added {
-            for &sym in symbols {
-                if self.slot_index.contains_key(&sym) {
-                    continue;
-                }
-                let code = self.slots.len() as u32 + 1;
-                self.slots.push(sym);
-                self.slot_index.insert(sym, code);
+        let mut slots = if self.slots.len() + needed > CHAR_CODES.len() {
+            Vec::new()
+        } else {
+            self.slots.clone()
+        };
+        for &sym in symbols {
+            if !slots.contains(&sym) {
+                slots.push(sym);
             }
-            self.upload_keymap()?;
         }
-        Ok(())
+        self.install_keymap(slots)
     }
+}
+
+/// Async so that dropping the action stops typing between characters. The
+/// lock covers one keymap update or one key tap, never an await.
+pub(crate) async fn type_text(input: &Mutex<WaylandInput>, text: &str) -> Result<(), DesktopError> {
+    let symbols: Vec<u32> = text.chars().map(char_symbol).collect();
+    let mut start = 0;
+    while start < symbols.len() {
+        // In order of first appearance, so the same text gets the same codes.
+        let mut chars = Vec::new();
+        let mut end = start;
+        while end < symbols.len() {
+            let sym = symbols[end];
+            if named_code(sym).is_none() && !chars.contains(&sym) {
+                if chars.len() == CHAR_CODES.len() {
+                    break;
+                }
+                chars.push(sym);
+            }
+            end += 1;
+        }
+        input.lock().unwrap().prepare_chunk(&chars)?;
+        for &sym in &symbols[start..end] {
+            input.lock().unwrap().tap(sym)?;
+            tokio::time::sleep(TEXT_KEY_PAUSE).await;
+        }
+        start = end;
+    }
+    Ok(())
 }
 
 /// Physical pixels to compositor logical position.
@@ -569,6 +605,31 @@ fn char_symbol(ch: char) -> u32 {
     }
 }
 
+/// The real evdev code of a named key, so KeyboardEvent.code and shortcuts
+/// match a physical keyboard.
+fn named_code(sym: u32) -> Option<u32> {
+    Some(match sym {
+        0xff1b => 1,                           // Escape
+        0xff08 => 14,                          // BackSpace
+        0xff09 => 15,                          // Tab
+        0xff0d => 28,                          // Return
+        0xff50 => 102,                         // Home
+        0xff52 => 103,                         // Up
+        0xff55 => 104,                         // Prior
+        0xff51 => 105,                         // Left
+        0xff53 => 106,                         // Right
+        0xff57 => 107,                         // End
+        0xff54 => 108,                         // Down
+        0xff56 => 109,                         // Next
+        0xff63 => 110,                         // Insert
+        0xffff => 111,                         // Delete
+        0xffbe..=0xffc7 => sym - 0xffbe + 59,  // F1 to F10
+        0xffc8..=0xffc9 => sym - 0xffc8 + 87,  // F11, F12
+        0xffca..=0xffd5 => sym - 0xffca + 183, // F13 to F24
+        _ => return None,
+    })
+}
+
 fn keysym_name(sym: u32) -> Option<String> {
     let name = match sym {
         0xff08 => "BackSpace",
@@ -648,23 +709,26 @@ fn keysym_shifted(sym: u32) -> Option<u32> {
     })
 }
 
+/// Every named key is always present, so pressing one never needs a new keymap.
 fn keymap_text(slots: &[u32]) -> String {
+    let named = (0xff00..=0xffff).filter_map(|sym| Some((named_code(sym)?, sym)));
+    let keys: Vec<(u32, u32)> = named
+        .chain(CHAR_CODES.into_iter().zip(slots.iter().copied()))
+        .collect();
+    let maximum = keys.iter().map(|&(code, _)| code + 8).max().unwrap_or(8);
     let mut text = String::from("xkb_keymap {\n");
-    let maximum = slots.len() + 9;
     text.push_str("xkb_keycodes \"(unnamed)\" {\nminimum = 8;\n");
     text.push_str(&format!("maximum = {maximum};\n"));
-    for index in 0..slots.len() {
-        let code = index + 1;
+    for &(code, _) in &keys {
         text.push_str(&format!("<K{code}> = {};\n", code + 8));
     }
     text.push_str("};\n");
     text.push_str("xkb_types \"(unnamed)\" { include \"complete\" };\n");
     text.push_str("xkb_compatibility \"(unnamed)\" { include \"complete\" };\n");
     text.push_str("xkb_symbols \"(unnamed)\" {\n");
-    for (index, sym) in slots.iter().enumerate() {
-        let code = index + 1;
-        let name = keysym_name(*sym).unwrap_or_else(|| "NoSymbol".into());
-        match keysym_shifted(*sym).and_then(keysym_name) {
+    for &(code, sym) in &keys {
+        let name = keysym_name(sym).unwrap_or_else(|| "NoSymbol".into());
+        match keysym_shifted(sym).and_then(keysym_name) {
             Some(shifted) => {
                 text.push_str(&format!("key <K{code}> {{ [ {name}, {shifted} ] }};\n"))
             }
@@ -678,6 +742,438 @@ fn keymap_text(slots: &[u32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, VecDeque};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Sent {
+        Keymap(String),
+        Key { code: u32, pressed: bool },
+        Modifiers(u32),
+        Destroy,
+    }
+
+    type Log = Arc<Mutex<Vec<(u32, Sent)>>>;
+
+    /// The client's byte stream plus the descriptors that arrive with it.
+    struct Wire {
+        stream: UnixStream,
+        bytes: VecDeque<u8>,
+        fds: VecDeque<OwnedFd>,
+    }
+
+    impl Wire {
+        fn read_exact(&mut self, out: &mut [u8]) -> bool {
+            while self.bytes.len() < out.len() {
+                let mut data = [0u8; 4096];
+                let mut control = [0u64; 32];
+                let mut iov = libc::iovec {
+                    iov_base: data.as_mut_ptr().cast(),
+                    iov_len: data.len(),
+                };
+                // SAFETY: msghdr is plain data and every pointer in it refers to a
+                // live local buffer of the stated length.
+                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = control.as_mut_ptr().cast();
+                msg.msg_controllen = std::mem::size_of_val(&control);
+                let read = unsafe {
+                    libc::recvmsg(self.stream.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC)
+                };
+                if read <= 0 {
+                    return false;
+                }
+                self.bytes.extend(&data[..read as usize]);
+                // SAFETY: the kernel filled msg; SCM_RIGHTS data is an array of
+                // descriptors this process now owns.
+                unsafe {
+                    let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                    while !cmsg.is_null() {
+                        if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                            && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                        {
+                            let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                            let fds = libc::CMSG_DATA(cmsg).cast::<i32>();
+                            for index in 0..len / 4 {
+                                let fd = fds.add(index).read_unaligned();
+                                self.fds.push_back(OwnedFd::from_raw_fd(fd));
+                            }
+                        }
+                        cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                    }
+                }
+            }
+            let len = out.len();
+            for (byte, read) in out.iter_mut().zip(self.bytes.drain(..len)) {
+                *byte = read;
+            }
+            true
+        }
+    }
+
+    /// A compositor on the far end of a socketpair that logs every request a
+    /// virtual keyboard receives, keymaps as their text.
+    fn fake_compositor() -> (WaylandInput, Log) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let log = Log::default();
+        let server_log = log.clone();
+        std::thread::spawn(move || serve(server, &server_log));
+        let conn = Connection::from_socket(client).unwrap();
+        (WaylandInput::from_connection(conn).unwrap(), log)
+    }
+
+    fn serve(stream: UnixStream, log: &Log) {
+        let mut writer = stream.try_clone().unwrap();
+        let mut wire = Wire {
+            stream,
+            bytes: VecDeque::new(),
+            fds: VecDeque::new(),
+        };
+        let mut send = |object: u32, opcode: u32, body: &[u8]| {
+            let size = (8 + body.len()) as u32;
+            let mut message = object.to_ne_bytes().to_vec();
+            message.extend(((size << 16) | opcode).to_ne_bytes());
+            message.extend(body);
+            std::io::Write::write_all(&mut writer, &message).unwrap();
+        };
+        let (mut registry, mut manager, mut keyboards) = (0, 0, HashSet::new());
+        let mut header = [0u8; 8];
+        while wire.read_exact(&mut header) {
+            let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
+            let word = u32::from_ne_bytes(header[4..].try_into().unwrap());
+            let mut body = vec![0u8; (word >> 16) as usize - 8];
+            assert!(wire.read_exact(&mut body));
+            let args: Vec<u32> = body
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| u32::from_ne_bytes(chunk))
+                .collect();
+            match (object, word & 0xffff) {
+                // wl_display.sync: done, then free the callback id.
+                (1, 0) => {
+                    send(args[0], 0, &0u32.to_ne_bytes());
+                    send(1, 1, &args[0].to_ne_bytes());
+                }
+                // wl_display.get_registry: announce the three globals.
+                (1, 1) => {
+                    registry = args[0];
+                    for (name, interface) in [
+                        (1u32, "wl_seat"),
+                        (2, "zwlr_virtual_pointer_manager_v1"),
+                        (3, "zwp_virtual_keyboard_manager_v1"),
+                    ] {
+                        let mut global = name.to_ne_bytes().to_vec();
+                        global.extend((interface.len() as u32 + 1).to_ne_bytes());
+                        global.extend(interface.as_bytes());
+                        global.resize(global.len() + 4 - interface.len() % 4, 0);
+                        global.extend(1u32.to_ne_bytes());
+                        send(registry, 0, &global);
+                    }
+                }
+                (id, 0) if id == registry && args[0] == 3 => manager = *args.last().unwrap(),
+                (id, 0) if id == manager => {
+                    keyboards.insert(args[1]);
+                }
+                (id, opcode) if keyboards.contains(&id) => {
+                    let sent = match opcode {
+                        // keymap(format, fd, size): the fd travels out of band.
+                        0 => {
+                            let file = File::from(wire.fds.pop_front().unwrap());
+                            let mut text = vec![0u8; args[1] as usize];
+                            file.read_exact_at(&mut text, 0).unwrap();
+                            Sent::Keymap(String::from_utf8(text).unwrap())
+                        }
+                        1 => Sent::Key {
+                            code: args[1],
+                            pressed: args[2] == 1,
+                        },
+                        2 => Sent::Modifiers(args[0]),
+                        _ => Sent::Destroy,
+                    };
+                    log.lock().unwrap().push((id, sent));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits until the compositor has handled every request sent so far, checks
+    /// what Hyprland needs and returns the log.
+    fn settle(input: &Mutex<WaylandInput>, log: &Log) -> Vec<(u32, Sent)> {
+        let mut input = input.lock().unwrap();
+        let WaylandInput { queue, state, .. } = &mut *input;
+        queue.roundtrip(state).unwrap();
+        let log = log.lock().unwrap().clone();
+        let (mut keymapped, mut destroyed) = (HashSet::new(), HashSet::new());
+        let mut held = HashSet::new();
+        for (keyboard, sent) in &log {
+            let keyboard = *keyboard;
+            assert!(!destroyed.contains(&keyboard), "{sent:?} after destroy");
+            match *sent {
+                Sent::Keymap(_) => assert!(keymapped.insert(keyboard), "second keymap"),
+                Sent::Destroy => {
+                    assert!(!held.iter().any(|&(k, _)| k == keyboard), "destroyed held");
+                    destroyed.insert(keyboard);
+                }
+                Sent::Key { code, pressed } => {
+                    assert!(keymapped.contains(&keyboard), "key before keymap");
+                    let changed = if pressed {
+                        held.insert((keyboard, code))
+                    } else {
+                        held.remove(&(keyboard, code))
+                    };
+                    assert!(changed, "{sent:?} repeats the key state");
+                }
+                Sent::Modifiers(_) => assert!(keymapped.contains(&keyboard)),
+            }
+        }
+        log
+    }
+
+    fn presses(log: &[(u32, Sent)]) -> usize {
+        log.iter()
+            .filter(|(_, sent)| matches!(sent, Sent::Key { pressed: true, .. }))
+            .count()
+    }
+
+    /// Each evdev code's keysym levels, read as a compositor reads the keymap:
+    /// key names resolve through the keycodes section, whose codes must be
+    /// distinct and within the declared maximum.
+    fn parse_keymap(text: &str) -> HashMap<u32, Vec<String>> {
+        let maximum: u32 = text
+            .lines()
+            .find_map(|line| line.strip_prefix("maximum = ")?.strip_suffix(';'))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (mut keycodes, mut levels) = (HashMap::new(), HashMap::new());
+        for line in text.lines() {
+            if let Some((name, keycode)) = line.strip_prefix('<').and_then(|l| l.split_once("> = "))
+            {
+                let keycode: u32 = keycode.strip_suffix(';').unwrap().parse().unwrap();
+                assert!((8..=maximum).contains(&keycode), "{line} past {maximum}");
+                assert!(!keycodes.values().any(|&code| code == keycode - 8), "{line}");
+                keycodes.insert(name, keycode - 8);
+            } else if let Some((name, syms)) =
+                line.strip_prefix("key <").and_then(|l| l.split_once("> { [ "))
+            {
+                let syms = syms.strip_suffix(" ] };").unwrap();
+                levels.insert(keycodes[name], syms.split(", ").map(String::from).collect());
+            }
+        }
+        levels
+    }
+
+    /// Each press as the compositor reads it: the evdev code and the keysym it
+    /// has in its keyboard's keymap.
+    fn typed(log: &[(u32, Sent)]) -> Vec<(u32, String)> {
+        let mut keymaps = HashMap::new();
+        let mut typed = Vec::new();
+        for (keyboard, sent) in log {
+            match sent {
+                Sent::Keymap(text) => {
+                    keymaps.insert(*keyboard, parse_keymap(text));
+                }
+                Sent::Key {
+                    code,
+                    pressed: true,
+                } => typed.push((*code, keymaps[keyboard][code][0].clone())),
+                _ => {}
+            }
+        }
+        typed
+    }
+
+    /// The keysyms a physical keyboard produces for `text`.
+    fn keysyms(text: &str) -> Vec<String> {
+        text.chars()
+            .map(|ch| match ch {
+                '\n' => "Return".into(),
+                '\t' => "Tab".into(),
+                '\u{8}' => "BackSpace".into(),
+                ch => format!("U{:04X}", ch as u32),
+            })
+            .collect()
+    }
+
+    /// Printable keys in linux/input-event-codes.h.
+    fn printable(code: u32) -> bool {
+        matches!(code, 2..=13 | 16..=27 | 30..=41 | 43..=53 | 57 | 86)
+    }
+
+    /// (key name, keysym, evdev code) of every named key.
+    fn named_keys() -> Vec<(String, String, u32)> {
+        let fixed = [
+            ("escape", "Escape", 1),
+            ("backspace", "BackSpace", 14),
+            ("tab", "Tab", 15),
+            ("enter", "Return", 28),
+            ("home", "Home", 102),
+            ("up", "Up", 103),
+            ("pageup", "Prior", 104),
+            ("left", "Left", 105),
+            ("right", "Right", 106),
+            ("end", "End", 107),
+            ("down", "Down", 108),
+            ("pagedown", "Next", 109),
+            ("insert", "Insert", 110),
+            ("delete", "Delete", 111),
+        ];
+        let function = (1..=24).map(|n| {
+            let code = match n {
+                1..=10 => 58 + n,
+                11 | 12 => 76 + n,
+                _ => 170 + n,
+            };
+            (format!("f{n}"), format!("F{n}"), code)
+        });
+        fixed
+            .into_iter()
+            .map(|(key, sym, code)| (key.into(), sym.into(), code))
+            .chain(function)
+            .collect()
+    }
+
+    /// Distinct characters well past the 49 printable codes, mixed with the
+    /// named keys that text can carry.
+    fn many_characters() -> String {
+        let ascii: String = (' '..='~').collect();
+        let latin: String = ('¡'..='ÿ').collect();
+        format!("hello, world!\n{ascii}\t{latin}€界😀\u{8}è\nhello again, world!")
+    }
+
+    /// Asserts each typed character produced its keysym, characters on
+    /// printable codes and Return, Tab and BackSpace on their real codes.
+    fn assert_typed(text: &str, typed: &[(u32, String)]) {
+        let names: Vec<&String> = typed.iter().map(|(_, name)| name).collect();
+        assert_eq!(names, keysyms(text).iter().collect::<Vec<_>>());
+        for (ch, &(code, _)) in text.chars().zip(typed) {
+            match ch {
+                '\n' => assert_eq!(code, 28),
+                '\t' => assert_eq!(code, 15),
+                '\u{8}' => assert_eq!(code, 14),
+                ch => assert!(printable(code), "{ch:?} on {code}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn text_past_the_pool_types_fully_on_printable_codes() {
+        let (input, log) = fake_compositor();
+        let input = Mutex::new(input);
+        let text = many_characters();
+        type_text(&input, &text).await.unwrap();
+        assert_typed(&text, &typed(&settle(&input, &log)));
+    }
+
+    #[test]
+    fn keys_past_the_pool_press_fully_on_printable_codes() {
+        let (input, log) = fake_compositor();
+        let input = Mutex::new(input);
+        // Lowercase only: key() reads a single letter case-insensitively.
+        let keys: String = ('!'..='@').chain('['..='`').chain('à'..='ÿ').collect();
+        for ch in keys.chars() {
+            let key = ch.to_string();
+            input.lock().unwrap().key(&key, true).unwrap();
+            input.lock().unwrap().key(&key, false).unwrap();
+        }
+        assert_typed(&keys, &typed(&settle(&input, &log)));
+    }
+
+    #[tokio::test]
+    async fn named_keys_press_their_real_evdev_codes() {
+        let (input, log) = fake_compositor();
+        let input = Mutex::new(input);
+        let named = named_keys();
+        type_text(&input, "a").await.unwrap();
+        for (key, _, _) in &named {
+            input.lock().unwrap().key(key, true).unwrap();
+            input.lock().unwrap().key(key, false).unwrap();
+        }
+        let typed = typed(&settle(&input, &log));
+        let expected: Vec<(u32, String)> = named
+            .into_iter()
+            .map(|(_, sym, code)| (code, sym))
+            .collect();
+        assert_eq!(typed[1..], expected);
+    }
+
+    #[tokio::test]
+    async fn the_same_requests_press_the_same_codes() {
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let (input, log) = fake_compositor();
+            let input = Mutex::new(input);
+            input.lock().unwrap().key("q", true).unwrap();
+            input.lock().unwrap().key("q", false).unwrap();
+            type_text(&input, &many_characters()).await.unwrap();
+            runs.push(typed(&settle(&input, &log)));
+        }
+        assert_eq!(runs[0], runs[1]);
+    }
+
+    #[tokio::test]
+    async fn new_symbols_after_the_first_keymap_reach_a_fresh_keyboard() {
+        let (input, log) = fake_compositor();
+        let input = Mutex::new(input);
+        for (key, pressed) in [("ctrl", true), ("a", true), ("a", false), ("ctrl", false)] {
+            input.lock().unwrap().key(key, pressed).unwrap();
+        }
+        type_text(&input, "hello world").await.unwrap();
+        type_text(&input, "xyz è").await.unwrap();
+        let log = settle(&input, &log);
+        assert_eq!(presses(&log), 1 + 11 + 5);
+        // Ctrl, set on the first keyboard, is still held for the 'a' press.
+        let a = log
+            .iter()
+            .position(|(_, sent)| matches!(sent, Sent::Key { pressed: true, .. }))
+            .unwrap();
+        let modifiers = log[..a]
+            .iter()
+            .rev()
+            .find_map(|(keyboard, sent)| match *sent {
+                Sent::Modifiers(mods) if *keyboard == log[a].0 => Some(mods),
+                _ => None,
+            });
+        assert_eq!(modifiers, Some(1 << 2));
+    }
+
+    #[test]
+    fn a_new_symbol_is_refused_while_a_key_is_held() {
+        let (input, log) = fake_compositor();
+        let input = Mutex::new(input);
+        input.lock().unwrap().key("a", true).unwrap();
+        let refused = input.lock().unwrap().key("b", true);
+        assert!(matches!(refused, Err(DesktopError::InvalidInput(_))));
+        input.lock().unwrap().key("a", false).unwrap();
+        input.lock().unwrap().key("b", true).unwrap();
+        input.lock().unwrap().key("b", false).unwrap();
+        assert_eq!(presses(&settle(&input, &log)), 2);
+    }
+
+    #[tokio::test]
+    async fn dropping_type_text_stops_typing() {
+        let (input, log) = fake_compositor();
+        let input = Mutex::new(input);
+        let text = "the quick brown fox ".repeat(30);
+        let typing = type_text(&input, &text);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), typing)
+                .await
+                .is_err()
+        );
+        let at_drop = presses(&settle(&input, &log));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let later = presses(&settle(&input, &log));
+        assert!(at_drop > 0 && at_drop < text.len(), "{at_drop}");
+        assert_eq!(later, at_drop);
+    }
 
     #[test]
     fn wayland_button_enum_values_match_the_protocol() {
@@ -726,15 +1222,30 @@ mod tests {
     }
 
     #[test]
-    fn keymap_text_maps_each_symbol_to_a_logical_evdev_code() {
-        let text = keymap_text(&[char_symbol('a'), char_symbol('é'), 0xff0d]);
-        assert!(text.contains("<K1> = 9;"));
-        assert!(text.contains("<K3> = 11;"));
-        assert!(text.contains("key <K1> { [ U0061, U0041 ] };"));
-        assert!(text.contains("key <K2> { [ U00E9, U00C9 ] };"));
-        assert!(text.contains("key <K3> { [ Return ] };"));
-        assert!(text.contains("maximum = 12;"));
-        assert!(keymap_text(&[]).contains("maximum = 9;"));
+    fn keymap_text_puts_named_keys_on_real_codes_and_characters_on_printable_ones() {
+        let named: HashMap<u32, Vec<String>> = named_keys()
+            .into_iter()
+            .map(|(_, sym, code)| (code, vec![sym]))
+            .collect();
+        assert_eq!(parse_keymap(&keymap_text(&[])), named);
+        let keymap = parse_keymap(&keymap_text(&[
+            char_symbol('a'),
+            char_symbol('é'),
+            char_symbol(','),
+        ]));
+        let mut characters: Vec<Vec<String>> = keymap
+            .into_iter()
+            .filter(|(code, levels)| named.get(code) != Some(levels))
+            .map(|(code, levels)| {
+                assert!(printable(code), "{levels:?} on {code}");
+                levels
+            })
+            .collect();
+        characters.sort();
+        assert_eq!(
+            characters,
+            [["U002C", "U003C"], ["U0061", "U0041"], ["U00E9", "U00C9"]]
+        );
     }
 
     #[test]
