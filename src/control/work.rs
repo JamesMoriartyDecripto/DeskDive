@@ -58,6 +58,10 @@ impl VerifyBudget {
     }
 }
 
+/// Applications animate wheel scrolling. A frame captured right after the last
+/// tick shows a position the page is about to leave, and the model overshoots.
+const SCROLL_SETTLE: Duration = Duration::from_millis(300);
+
 impl Work {
     // A short advisory call may expire independently of the enclosing action.
     pub(super) async fn decide<T>(
@@ -598,6 +602,7 @@ impl Work {
         let mut resolved_window_id: Option<String> = None;
         let mut grounded = false;
         let mut effect = String::new();
+        let scrolled = matches!(&update, Update::Ready(Action::Scroll { .. }));
         let (receipt, target_roi) = match update {
             Update::SemanticAction {
                 intent,
@@ -780,6 +785,15 @@ impl Work {
             let grounding =
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
+        }
+        if scrolled {
+            // Cancellation is reported by the capture below, with the receipt.
+            let _ = self
+                .wait(async {
+                    tokio::time::sleep(SCROLL_SETTLE).await;
+                    Ok::<_, ControlError>(())
+                })
+                .await;
         }
         let after = match self.after(receipt).await {
             Ok(frame) => frame,
