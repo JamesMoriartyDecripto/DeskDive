@@ -18,6 +18,8 @@ pub mod kwin;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
+pub(crate) mod niri;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;

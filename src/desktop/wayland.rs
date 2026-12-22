@@ -2,7 +2,12 @@
 //! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
 //! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME uses a
 //! session-scoped ScreenCast portal stream, also available as a KDE fallback.
-//! No global input capabilities are assumed in a Wayland session.
+//! Input injection is opt-in (DESKDIVE_WAYLAND_INPUT=1) and requires the
+//! wlroots virtual pointer/keyboard protocols plus read access to
+//! /dev/input/event* for physical takeover monitoring.
+
+mod evdev;
+mod input;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -43,6 +48,8 @@ pub struct WaylandDesktop {
 struct CaptureDriver {
     core: Arc<DesktopCore>,
     capture: Arc<Mutex<CaptureSession>>,
+    input: Option<Arc<Mutex<input::WaylandInput>>>,
+    capabilities: Capabilities,
 }
 
 enum CaptureSession {
@@ -1349,7 +1356,9 @@ fn map_spectacle_frame(
 }
 
 fn unavailable() -> DesktopError {
-    DesktopError::Unavailable("Wayland input".into())
+    DesktopError::Unavailable(
+        "Wayland input is disabled or unavailable (set DESKDIVE_WAYLAND_INPUT=1 with virtual pointer/keyboard protocols and /dev/input access)".into(),
+    )
 }
 
 fn kwin_error_is_unavailable(error: &DesktopError) -> bool {
@@ -1438,6 +1447,12 @@ impl WaylandDesktop {
         })
     }
 
+    /// The opened driver, when it can inject input (`DESKDIVE_WAYLAND_INPUT=1`).
+    /// Without it the backend stays capture-only, as before the opt-in.
+    fn input_driver(&self) -> Option<&CaptureDriver> {
+        self.driver.get().filter(|driver| driver.input.is_some())
+    }
+
     // Driver::monitors is shared by observation and input validation. Open
     // only for an actual frame request, before resolving the selected source.
     async fn for_capture(&self, request: &CaptureRequest) -> Result<&CaptureDriver, DesktopError> {
@@ -1483,19 +1498,41 @@ impl DesktopBackend for WaylandDesktop {
     }
 
     fn capabilities(&self) -> Capabilities {
-        capture_only()
+        self.input_driver().map_or_else(capture_only, Driver::caps)
     }
 
     fn apply(
         &self,
-        _: u64,
-        _: Primitive,
-        _: CancellationToken,
+        observation_id: u64,
+        primitive: Primitive,
+        token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
-        Box::pin(async { Err(unavailable()) })
+        match self.input_driver() {
+            Some(driver) => DesktopBackend::apply(driver, observation_id, primitive, token),
+            None => Box::pin(async { Err(unavailable()) }),
+        }
+    }
+
+    fn apply_paced(
+        &self,
+        observation_id: u64,
+        primitive: Primitive,
+        pacing: crate::control::ActionPacing,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        match self.input_driver() {
+            Some(driver) => {
+                DesktopBackend::apply_paced(driver, observation_id, primitive, pacing, token)
+            }
+            None => Box::pin(async { Err(unavailable()) }),
+        }
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        // One physical monitor only: the input opt-in brings its own.
+        if let Some(driver) = self.input_driver() {
+            return DesktopBackend::events(driver);
+        }
         if self.monitor {
             return physical::WAYLAND_MONITOR.sync_scope(self.monitor, physical::events);
         }
@@ -1503,7 +1540,10 @@ impl DesktopBackend for WaylandDesktop {
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
-        Box::pin(async { Ok(()) })
+        match self.input_driver() {
+            Some(driver) => DesktopBackend::release_all_inputs(driver),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 }
 
@@ -1521,10 +1561,80 @@ impl CaptureDriver {
             CaptureTool::Portal => CaptureSession::Portal(portal::Session::open(restore_token)?),
             _ => Self::new_grim()?,
         };
+        let opt_in = input::enabled();
+        let input = if opt_in {
+            match input::WaylandInput::connect() {
+                Ok(input) => Some(Arc::new(Mutex::new(input))),
+                Err(error) => {
+                    tracing::warn!("Wayland input opt-in unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let monitoring = opt_in && evdev::probe();
+        if opt_in && !monitoring {
+            tracing::warn!(
+                "Wayland physical input monitor unavailable; desktop actions stay fail-closed"
+            );
+        }
+        let capabilities = Capabilities {
+            capture: true,
+            capture_exclusion: false,
+            input_injection: input.is_some(),
+            physical_input_monitoring: monitoring,
+            keyboard_confirmation: false,
+            intervention: monitoring.then_some(InterventionCapability {
+                source: InterventionSource::Evdev,
+                relinquishment_bound: Duration::from_millis(100),
+            }),
+        };
         Ok(Self {
             core: Arc::default(),
             capture: Arc::new(Mutex::new(session)),
+            input,
+            capabilities,
         })
+    }
+
+    fn input_layout(&self) -> Result<Vec<(Rect, Rect)>, DesktopError> {
+        let mut capture = self.capture.lock().unwrap();
+        match &mut *capture {
+            CaptureSession::Plasma(session) => {
+                session.refresh()?;
+                Ok(session
+                    .monitors
+                    .iter()
+                    .map(|monitor| (monitor.info.bounds, monitor.logical))
+                    .collect())
+            }
+            CaptureSession::Hyprland(monitors) => Ok(monitors
+                .iter()
+                .map(|monitor| (monitor.info.bounds, monitor.logical))
+                .collect()),
+            CaptureSession::Single { bounds, .. } => Ok(vec![(
+                *bounds,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: bounds.width,
+                    height: bounds.height,
+                },
+            )]),
+            CaptureSession::Portal(session) => {
+                let monitor = session.monitor()?;
+                Ok(vec![(
+                    monitor.bounds,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: monitor.bounds.width,
+                        height: monitor.bounds.height,
+                    },
+                )])
+            }
+        }
     }
 
     fn new_grim() -> Result<CaptureSession, DesktopError> {
@@ -1683,8 +1793,10 @@ impl Driver for CaptureDriver {
     }
 
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+        // Hyprland reads focus from hyprctl, niri from its IPC. Other
+        // compositors keep the honest None.
         if !hyprland::detected() {
-            return Ok(None);
+            return Ok(super::niri::focused_window());
         }
         let session = self.capture.lock().unwrap();
         let monitors = match &*session {
@@ -1701,30 +1813,54 @@ impl Driver for CaptureDriver {
         Ok(hyprland::active_window(monitors))
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
-        Ok(None)
+        Ok(self
+            .input
+            .as_ref()
+            .and_then(|input| input.lock().unwrap().pointer_state()))
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        let monitors = self.input_layout()?;
+        let (nx, ny) = input::normalized_layout_point(&monitors, x, y)?;
+        input.lock().unwrap().move_absolute(nx, ny, (x, y))
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        input.lock().unwrap().button(button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        input.lock().unwrap().wheel(delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        input.lock().unwrap().key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        let Some(input) = &self.input else {
+            return Err(unavailable());
+        };
+        input::type_text(input, text).await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
-        Box::pin(futures::stream::pending())
+        if self.capabilities.physical_input_monitoring {
+            evdev::subscribe()
+        } else {
+            // No physical input monitoring is claimed, so there is nothing to report.
+            // An error here would end the whole session, including observation.
+            Box::pin(futures::stream::pending())
+        }
     }
     fn caps(&self) -> Capabilities {
-        capture_only()
+        self.capabilities
     }
 }
 
@@ -1750,6 +1886,11 @@ mod tests {
                 tool: CaptureTool::Grim,
                 bounds,
             })),
+            input: None,
+            capabilities: Capabilities {
+                capture: true,
+                ..Capabilities::default()
+            },
         }
     }
 
@@ -2657,6 +2798,56 @@ mod tests {
         assert!(caps.capture);
         assert!(!caps.input_injection && !caps.physical_input_monitoring);
         assert!(!caps.capture_exclusion);
+    }
+
+    /// Manual typing probe against a real compositor; never runs in CI.
+    /// Types DD_TYPE_TEXT into the focused window through the Driver. With
+    /// DD_TYPE_TIMEOUT_MS the call is dropped after that long, as a takeover
+    /// drops it, and the probe waits so any keys still sent after the drop land.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "types into the focused window of the live Wayland session"]
+    async fn typing_probe() {
+        let text = std::env::var("DD_TYPE_TEXT").unwrap_or_else(|_| "hello".into());
+        // Input lives on the capture driver; WaylandDesktop only delegates to it.
+        let desktop =
+            tokio::task::spawn_blocking(|| CaptureDriver::open(CaptureTool::detect(), false))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(desktop.caps().input_injection, "set DESKDIVE_WAYLAND_INPUT=1");
+        let started = Instant::now();
+        match std::env::var("DD_TYPE_TIMEOUT_MS").ok().and_then(|ms| ms.parse().ok()) {
+            Some(ms) => {
+                let dropped =
+                    tokio::time::timeout(Duration::from_millis(ms), desktop.type_text(&text))
+                        .await
+                        .is_err();
+                println!("PROBE dropped={dropped} at {}ms", started.elapsed().as_millis());
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            None => {
+                // Segments split on '§' run in one session, as an agent's actions do;
+                // "key:a+b" presses a chord, anything else is typed.
+                for segment in text.split('§') {
+                    let result = match segment.strip_prefix("key:") {
+                        Some(chord) => {
+                            let keys: Vec<&str> = chord.split('+').collect();
+                            let mut result = Ok(());
+                            for key in &keys {
+                                result = result.and(desktop.key(key, true));
+                            }
+                            for key in keys.iter().rev() {
+                                result = result.and(desktop.key(key, false));
+                            }
+                            result
+                        }
+                        None => desktop.type_text(segment).await,
+                    };
+                    println!("PROBE {segment:?} -> {result:?} at {}ms", started.elapsed().as_millis());
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
     }
 }
 

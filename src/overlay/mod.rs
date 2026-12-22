@@ -60,6 +60,34 @@ pub fn platform_overlay_with_options(
                 .into(),
         ));
     }
+    // xwayland-satellite on niri does not implement X11 override-redirect
+    // windows: the compositor tiles them as ordinary windows. That turned the
+    // X11 HUD into a column of repeated Pill tiles whenever DeskDive drove
+    // XWayland on niri. A Wayland compositor with layer-shell can host the
+    // native HUD even when input goes through XWayland, so prefer it there and
+    // never fall back to the X11 HUD on niri.
+    #[cfg(target_os = "linux")]
+    if niri_prefers_layer_shell_hud() {
+        #[cfg(feature = "wayland")]
+        match NativeOverlay::with_wayland_options(options.clone()) {
+            Ok(overlay) => return Ok(std::sync::Arc::new(overlay)),
+            Err(err) => {
+                tracing::warn!(
+                    "Native Wayland overlay unavailable ({err}); skipping the X11 HUD on niri \
+                     because xwayland-satellite tiles override-redirect windows"
+                );
+                return Ok(std::sync::Arc::new(NoopOverlay::new()));
+            }
+        }
+        #[cfg(not(feature = "wayland"))]
+        {
+            tracing::warn!(
+                "No native Wayland overlay without --features wayland; skipping the X11 HUD \
+                 on niri because xwayland-satellite tiles override-redirect windows"
+            );
+            return Ok(std::sync::Arc::new(NoopOverlay::new()));
+        }
+    }
     #[cfg(target_os = "linux")]
     if uses_native_wayland(&crate::session::resolve()) {
         #[cfg(feature = "wayland")]
@@ -81,6 +109,35 @@ pub fn platform_overlay_with_options(
         }
     }
     Ok(std::sync::Arc::new(NativeOverlay::with_options(options)?))
+}
+
+#[cfg(target_os = "linux")]
+fn niri_prefers_layer_shell_hud() -> bool {
+    wants_layer_shell_hud(
+        std::env::var("NIRI_SOCKET").ok().as_deref(),
+        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+        crate::session::wayland_reachable(),
+    )
+}
+
+/// niri keeps working through --session x11, but its X11 HUD cannot be
+/// presented reliably there either. Prefer the native layer-shell HUD whenever
+/// a niri Wayland display answers.
+#[cfg(target_os = "linux")]
+fn wants_layer_shell_hud(
+    niri_socket: Option<&str>,
+    current_desktop: Option<&str>,
+    wayland_reachable: bool,
+) -> bool {
+    if !wayland_reachable {
+        return false;
+    }
+    niri_socket.is_some_and(|value| !value.trim().is_empty())
+        || current_desktop.is_some_and(|value| {
+            value
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("niri"))
+        })
 }
 
 /// True when DeskDive will drive native Wayland. A Wayland desktop driven
@@ -105,6 +162,25 @@ mod tests {
                 note: None,
             },
         }
+    }
+
+    #[test]
+    fn niri_prefers_the_layer_shell_hud_when_wayland_answers() {
+        assert!(wants_layer_shell_hud(
+            Some("/run/user/1000/niri.wayland-1.sock"),
+            None,
+            true
+        ));
+        assert!(wants_layer_shell_hud(None, Some("niri"), true));
+        assert!(wants_layer_shell_hud(None, Some("ubuntu:Niri"), true));
+        assert!(!wants_layer_shell_hud(
+            Some("/run/user/1000/niri.wayland-1.sock"),
+            None,
+            false
+        ));
+        assert!(!wants_layer_shell_hud(None, Some("Hyprland"), true));
+        assert!(!wants_layer_shell_hud(None, None, true));
+        assert!(!wants_layer_shell_hud(Some(" "), Some("GNOME"), true));
     }
 
     #[test]

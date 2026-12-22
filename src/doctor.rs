@@ -383,9 +383,50 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
         Ok(desktop) => desktop,
         Err(e) => {
             report.check("Wayland capture", false, e.to_string(), fix);
+            report.check(
+                DoctorCheckInputInjection,
+                false,
+                "native Wayland input unavailable on this desktop",
+                "",
+            );
             return Ok(());
         }
     };
+    let caps = desktop.capabilities();
+    if caps.input_injection && caps.physical_input_monitoring {
+        report.check(
+            DoctorCheckInputInjection,
+            true,
+            "available via wlr virtual pointer/keyboard",
+            "",
+        );
+    } else if caps.input_injection {
+        report.check(
+            DoctorCheckInputInjection,
+            true,
+            "available, but physical input monitoring is unavailable; desktop actions stay fail-closed",
+            "make /dev/input/event* readable by the user (add the user to the input group)",
+        );
+    } else {
+        report.check(
+            DoctorCheckInputInjection,
+            false,
+            "native Wayland is capture-only. Guide cannot click or type",
+            "set DESKDIVE_WAYLAND_INPUT=1 on niri/wlroots and make /dev/input/event* readable",
+        );
+    }
+    if caps.input_injection {
+        report.check(
+            "Evdev physical input monitoring",
+            caps.physical_input_monitoring,
+            if caps.physical_input_monitoring {
+                "active"
+            } else {
+                "unavailable"
+            },
+            "make /dev/input/event* readable by the user (add the user to the input group)",
+        );
+    }
     let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {
