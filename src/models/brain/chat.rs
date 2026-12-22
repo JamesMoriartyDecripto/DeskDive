@@ -11,6 +11,15 @@ use std::collections::BTreeMap;
 
 pub(in crate::models) type Chat = Client<Protocol>;
 
+/// Added to DeskDive's own instructions only when replies are spoken
+/// (`reply_voice`): the chat wire otherwise sends no instructions at all.
+/// Brevity applies to what is said, never to the actions taken.
+const VOICE_INSTRUCTIONS: &str = "The user talks to you through a microphone and their words reach you as a transcript, so you do hear them. \
+Your text reply is read aloud. Act on requests with the tools right away instead of describing what you could do. \
+Speak in the user's language, briefly and conversationally: one to three short sentences that say what you did, \
+what you found, or the one question you need answered. No lists, headings, Markdown, code or emoji. \
+Give details only when the user asks for them.";
+
 #[derive(Clone)]
 pub(in crate::models) enum Protocol {
     DeepSeek(deepseek::Mode),
@@ -272,6 +281,15 @@ impl Codec for Protocol {
                 }
                 openai_compat::cache(&mut payload, &cfg.cache);
                 payload["stream_options"] = json!({"include_usage":true});
+                if cfg.speaks_replies() {
+                    payload["messages"]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(0, json!({"role":"system","content":format!(
+                            "{} {VOICE_INSTRUCTIONS}",
+                            super::responses::instructions(cfg.motor)
+                        )}));
+                }
                 "/chat/completions"
             }
             Self::DeepSeek(mode) => {

@@ -553,6 +553,7 @@ impl super::ResolvedRoute {
             && self.vision_max_edge == other.vision_max_edge
             && self.http_headers == other.http_headers
             && self.transcription_language == other.transcription_language
+            && self.reply_voice == other.reply_voice
     }
 }
 

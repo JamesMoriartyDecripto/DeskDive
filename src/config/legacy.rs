@@ -56,15 +56,18 @@ pub fn to_routing_config(
         let Some(provider) = app.providers.get(route.provider()) else {
             continue;
         };
-        let options = match (
-            !provider.http_headers.is_empty(),
-            provider.transcription_language.is_some(),
-        ) {
-            (false, false) => continue,
-            (true, false) => "http_headers",
-            (false, true) => "transcription_language",
-            (true, true) => "http_headers and transcription_language",
-        };
+        let options = [
+            (!provider.http_headers.is_empty()).then_some("http_headers"),
+            provider.transcription_language.is_some().then_some("transcription_language"),
+            provider.reply_voice.is_some().then_some("reply_voice"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ");
+        if options.is_empty() {
+            continue;
+        }
         if app.active_provider(role, route)?.is_some() {
             return Err(ModelError::Config(format!(
                 "The {role} provider requires v1 routing for {options}"

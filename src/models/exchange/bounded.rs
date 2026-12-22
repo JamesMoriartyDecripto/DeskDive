@@ -14,7 +14,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::usage::{Billing, gemini_usage};
 use crate::{
-    config::ProviderCacheConfig,
+    config::{ProviderCacheConfig, ReplyVoice},
     control::{Evidence, ResultMsg},
     models::{
         Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig, Verdict,
@@ -31,6 +31,39 @@ use crate::{
         },
     },
 };
+
+/// Longest wait for any one network step of the voice request.
+const REPLY_VOICE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Half a second of 24 kHz audio per queued chunk.
+const REPLY_VOICE_CHUNK: usize = 12_000;
+const REPLY_VOICE_AHEAD: Duration = Duration::from_secs(30);
+
+fn reply_voice_media_is_pcm_24k(media: &str) -> bool {
+    let mut parts = media.split(';').map(str::trim);
+    matches!(parts.next(), Some("audio/pcm" | "audio/l16"))
+        && parts.all(|p| match p.split_once('=') {
+            Some(("rate", rate)) => rate == "24000",
+            Some(("channels", channels)) => channels == "1",
+            _ => true,
+        })
+}
+
+/// Plain text for speech: no Markdown marks, whitespace collapsed.
+fn spoken_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '*' | '`' | '#' | '_'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn pcm_from_le_bytes(bytes: &[u8]) -> Vec<i16> {
+    bytes
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
 
 pub(in crate::models) enum Reports<'a> {
     Cumulative(Option<&'a UsageMeter>),
@@ -187,6 +220,14 @@ pub(in crate::models) struct Settings {
     still: bool,
     billing: Billing,
     usage: UsageMeter,
+    reply_voice: Option<ReplyVoice>,
+}
+
+impl Settings {
+    /// Replies are read aloud, so the Brain should talk rather than write.
+    pub(in crate::models) fn speaks_replies(&self) -> bool {
+        self.reply_voice.is_some()
+    }
 }
 
 type Sessions = Mutex<HashMap<String, Arc<Mutex<Transcript>>>>;
@@ -311,6 +352,7 @@ impl<C: Codec> Client<C> {
                 still: false,
                 billing: Billing::default(),
                 usage: UsageMeter::default(),
+                reply_voice: None,
             },
             codec,
             sessions: Arc::default(),
@@ -326,10 +368,120 @@ impl<C: Codec> Client<C> {
             if let Some(edge) = route.vision_max_edge {
                 config.vision.vision_max_edge = edge;
             }
+            if route.role == crate::models::CapabilityRole::Brain {
+                config.reply_voice.clone_from(&route.reply_voice);
+            }
+            tracing::debug!(
+                role = ?route.role,
+                reply_voice = config.reply_voice.is_some(),
+                "Bounded client routed"
+            );
         }
         config.billing = billing;
         config.blocks = blocks;
         self
+    }
+
+    /// Speaks a finished text reply, streaming audio as it arrives. A failed voice request never fails the turn.
+    async fn speak(
+        &self,
+        ctx: &Ctx,
+        text: &str,
+        events: &Events<BrainEvent>,
+    ) -> Result<(), ModelError> {
+        let Some(voice) = &self.config.reply_voice else {
+            return Ok(());
+        };
+        let spoken = spoken_text(text);
+        tracing::debug!(
+            chars = text.chars().count(),
+            spoken = spoken.chars().count(),
+            "Reply voice requested"
+        );
+        if spoken.is_empty() {
+            return Ok(());
+        }
+        let request = self.config.transport.post("/audio/speech").json(&serde_json::json!({
+            "model": voice.model,
+            "voice": voice.voice,
+            "input": spoken,
+            "response_format": "pcm",
+        }));
+        let started = Instant::now();
+        let synthesis = async {
+            let response = tokio::time::timeout(REPLY_VOICE_TIMEOUT, request.send())
+                .await
+                .map_err(|_| ModelError::Transport("request timed out".into()))?
+                .map_err(|e| ModelError::Transport(format!("request failed: {e}")))?;
+            let status = response.status();
+            let media = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !status.is_success() {
+                return Err(ModelError::Transport(format!("HTTP {}", status.as_u16())));
+            }
+            if !reply_voice_media_is_pcm_24k(&media) {
+                return Err(ModelError::Transport(format!(
+                    "unexpected audio format '{media}'"
+                )));
+            }
+            let mut stream = response.bytes_stream();
+            let mut pending = Vec::new();
+            let mut sent = 0usize;
+            let mut first: Option<Instant> = None;
+            while let Some(bytes) = tokio::time::timeout(REPLY_VOICE_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| ModelError::Transport("download stalled".into()))?
+            {
+                let bytes =
+                    bytes.map_err(|e| ModelError::Transport(format!("download failed: {e}")))?;
+                pending.extend_from_slice(&bytes);
+                // Keep an odd trailing byte for the next read.
+                while pending.len() >= REPLY_VOICE_CHUNK * 2 {
+                    let rest = pending.split_off(REPLY_VOICE_CHUNK * 2);
+                    let first = *first.get_or_insert_with(|| {
+                        tracing::debug!(ms = started.elapsed().as_millis() as u64, "Reply voice started");
+                        Instant::now()
+                    });
+                    // The owner rejects more than 60 s of queued audio, so stay
+                    // at most REPLY_VOICE_AHEAD ahead of the speaker.
+                    let due = first + Duration::from_millis(sent as u64 * 1000 / 24_000);
+                    if let Some(wait) = due.checked_duration_since(Instant::now() + REPLY_VOICE_AHEAD) {
+                        tokio::time::sleep(wait).await;
+                    }
+                    sent += REPLY_VOICE_CHUNK;
+                    events.emit(BrainEvent::Audio(pcm_from_le_bytes(&pending))).await?;
+                    pending = rest;
+                }
+            }
+            let tail = pcm_from_le_bytes(&pending);
+            if !tail.is_empty() {
+                sent += tail.len();
+                events.emit(BrainEvent::Audio(tail)).await?;
+            }
+            Ok(sent)
+        };
+        tokio::select! {
+            () = ctx.cancellation_token.cancelled() => {
+                tracing::debug!("Reply voice cancelled by a newer turn");
+                Err(ModelError::Cancelled)
+            }
+            result = synthesis => {
+                match result {
+                    Ok(samples) => tracing::debug!(
+                        samples,
+                        ms = started.elapsed().as_millis() as u64,
+                        "Reply voice synthesized"
+                    ),
+                    Err(ModelError::Cancelled) => return Err(ModelError::Cancelled),
+                    Err(error) => tracing::warn!("Reply voice unavailable: {error}"),
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn complete(
@@ -490,8 +642,10 @@ impl<C: Codec> Client<C> {
             history.merged = None;
             history.completed = history.messages.len();
             history.epoch.commit_staged();
+            self.speak(ctx, &text, events).await?;
             history.epoch.finished(events).await?;
         } else {
+            tracing::debug!(calls = history.pending.len(), "Reply ended with tool calls");
             for (call, update) in history.pending.iter().zip(updates) {
                 events
                     .emit(scene.event(ctx, &mut history.seq, call.id.clone(), update))
@@ -618,5 +772,31 @@ impl<C: Codec> Brain for Client<C> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod reply_voice_tests {
+    use super::{pcm_from_le_bytes, reply_voice_media_is_pcm_24k, spoken_text};
+
+    #[test]
+    fn accepts_only_mono_24k_pcm() {
+        assert!(reply_voice_media_is_pcm_24k("audio/pcm;rate=24000;channels=1"));
+        assert!(reply_voice_media_is_pcm_24k("audio/pcm"));
+        assert!(!reply_voice_media_is_pcm_24k("audio/pcm;rate=16000;channels=1"));
+        assert!(!reply_voice_media_is_pcm_24k("audio/pcm;rate=24000;channels=2"));
+        assert!(!reply_voice_media_is_pcm_24k("audio/mpeg"));
+        assert!(!reply_voice_media_is_pcm_24k("application/json"));
+    }
+
+    #[test]
+    fn speaks_the_whole_reply_without_markdown() {
+        assert_eq!(spoken_text("**Ciao!**\n- Tutto `ok`."), "Ciao! - Tutto ok.");
+        assert_eq!(spoken_text("  \n "), "");
+    }
+
+    #[test]
+    fn decodes_little_endian_samples_and_drops_a_trailing_byte() {
+        assert_eq!(pcm_from_le_bytes(&[0x01, 0x00, 0xff, 0xff, 0x7f]), vec![1, -1]);
     }
 }

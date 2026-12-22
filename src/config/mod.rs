@@ -280,6 +280,17 @@ pub struct ProviderConfig {
     pub cache: Option<ProviderCacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Speaks the Brain's text replies through `/audio/speech` on this
+    /// provider's endpoint. Only used when this provider serves the Brain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_voice: Option<ReplyVoice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyVoice {
+    pub model: String,
+    pub voice: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,6 +737,8 @@ impl ProviderConfig {
             self.reasoning_effort.as_deref(),
             self.vision_detail.as_deref(),
             self.transcription_language.as_deref(),
+            self.reply_voice.as_ref().map(|v| v.model.as_str()),
+            self.reply_voice.as_ref().map(|v| v.voice.as_str()),
             cache.and_then(|c| c.prompt_cache_key.as_deref()),
             cache.and_then(|c| c.keep_alive.as_deref()),
         ]
@@ -748,6 +761,13 @@ impl ProviderConfig {
             {
                 return Err(invalid("Invalid transcription language tag"));
             }
+        }
+        if self
+            .reply_voice
+            .as_ref()
+            .is_some_and(|v| v.model.trim().is_empty() || v.voice.trim().is_empty())
+        {
+            return Err(invalid("Reply voice needs a model and a voice"));
         }
         if self.kind.trim().is_empty()
             || self.model.as_ref().is_some_and(|s| s.trim().is_empty())

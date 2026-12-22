@@ -10,7 +10,7 @@ use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
-fn instructions(motor: super::MotorMode) -> String {
+pub(in crate::models) fn instructions(motor: super::MotorMode) -> String {
     let targeting = if motor == super::MotorMode::Grounded {
         "Use query only for each target or drag endpoint."
     } else {
