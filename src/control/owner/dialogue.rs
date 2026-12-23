@@ -15,6 +15,9 @@ use crate::models::{
 };
 
 const DEFERRED_LIMIT: usize = 256;
+/// Spoken phrases and what became of them. Off unless RUST_LOG enables
+/// `deskdive::heard=info`, since the default keeps phrases out of logs.
+const HEARD: &str = "deskdive::heard";
 const VOICE_HOOK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_QUEUED_UPDATES: usize = 8;
 const MAX_TOTAL_QUEUED: usize = 32;
@@ -1661,8 +1664,9 @@ impl Owner {
         let cancel = token.drop_guard();
         mic.check = Some(Box::pin(async move {
             let _cancel = cancel;
+            let verdict = tokio::time::timeout_at(deadline, decision).await;
             let accepted = matches!(
-                tokio::time::timeout_at(deadline, decision).await,
+                verdict,
                 Ok(Ok(
                     AddressabilityVerdict::Command | AddressabilityVerdict::Uncertain
                 ))
@@ -1671,6 +1675,14 @@ impl Owner {
                 Some(hook) if accepted => run_voice_hook(&hook, &command_text).await,
                 _ => false,
             };
+            let outcome = match verdict {
+                _ if handled => "voice command",
+                Ok(Ok(AddressabilityVerdict::Ignore)) => "ignored",
+                Ok(Ok(_)) => "accepted",
+                Ok(Err(_)) => "check failed",
+                Err(_) => "check timed out",
+            };
+            tracing::info!(target: HEARD, "{outcome}: {command_text}");
             let accepted = accepted && !handled;
             VoiceInput::Decided {
                 origin,
@@ -1692,11 +1704,14 @@ impl Owner {
                 text,
                 accepted,
             } => {
-                if !accepted
-                    || !self.permits(&origin)
+                if !accepted {
+                    return;
+                }
+                if !self.permits(&origin)
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    tracing::info!(target: HEARD, "dropped, not allowed now: {text}");
                     return;
                 }
                 if brain::is_disabled(&self.models.brain) {
@@ -1749,11 +1764,13 @@ impl Owner {
                     | "остановись"
                     | "fermati"
                     | "экстренная остановка" => {
+                        tracing::info!(target: HEARD, "stop: {text}");
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
                     "cancel" | "取消" | "отмена" | "отмени" | "отменить" | "annulla" =>
                     {
+                        tracing::info!(target: HEARD, "cancel: {text}");
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -1780,6 +1797,7 @@ impl Owner {
             }
             Some(Ok(SpeechEvent::Final(text))) => {
                 self.partial(String::new());
+                tracing::info!(target: HEARD, "heard: {text}");
                 let mic = self.speech.as_mut().unwrap();
                 if mic
                     .started_in
@@ -1787,12 +1805,14 @@ impl Owner {
                     .is_some_and(|generation| generation != self.status.generation_id)
                 {
                     mic.check = None;
+                    tracing::info!(target: HEARD, "dropped, began during an earlier turn: {text}");
                     return;
                 }
                 let command = addressed(&self.config, &text)
                     .unwrap_or_default()
                     .to_owned();
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
+                    tracing::info!(target: HEARD, "memory or dictation: {command}");
                     mic.check = None;
                     self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, command, None)
