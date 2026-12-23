@@ -101,6 +101,10 @@ const CHAR_CODES: [u32; 49] = [
     43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, // \ to /
     57, 86, // space, 102nd
 ];
+/// The US layout character on each CHAR_CODES key. Compositor shortcuts such
+/// as Hyprland's `SUPER, code:11` match the physical key, so a chord's
+/// character must sit on the key where a real keyboard has it.
+const US_LAYOUT: &str = "1234567890-=qwertyuiop[]asdfghjkl;'`\\zxcvbnm,./ <";
 const POINTER_EXTENT: u32 = 100_000;
 const WHEEL_STEP: f64 = 15.0;
 const TEXT_KEY_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
@@ -245,7 +249,7 @@ impl WaylandInput {
             keyboard_manager,
             keyboard,
             seat,
-            slots: Vec::new(),
+            slots: us_slots(),
             held_keys: HashSet::new(),
             mods: 0,
             keymap_uploaded: false,
@@ -332,6 +336,15 @@ impl WaylandInput {
     }
 
     fn allocate_symbol(&mut self, sym: u32) -> Result<u32, DesktopError> {
+        if let Some(index) = US_LAYOUT.chars().position(|ch| char_symbol(ch) == sym) {
+            if self.slots.get(index) == Some(&sym) {
+                self.ensure_keymap()?;
+            } else {
+                // Typed text may have moved it; put the whole layout back.
+                self.install_keymap(us_slots())?;
+            }
+            return Ok(CHAR_CODES[index]);
+        }
         if let Some(code) = self.code(sym) {
             self.ensure_keymap()?;
             return Ok(code);
@@ -632,6 +645,10 @@ fn named_code(sym: u32) -> Option<u32> {
         0xffca..=0xffd5 => sym - 0xffca + 183, // F13 to F24
         _ => return None,
     })
+}
+
+fn us_slots() -> Vec<u32> {
+    US_LAYOUT.chars().map(char_symbol).collect()
 }
 
 fn keysym_name(sym: u32) -> Option<String> {
@@ -1148,16 +1165,36 @@ mod tests {
         assert_eq!(modifiers, Some(1 << 2));
     }
 
+    #[tokio::test]
+    async fn chord_characters_press_their_us_layout_keys() {
+        let (input, log) = fake_compositor();
+        let input = Mutex::new(input);
+        for key in ["3", "2", "a"] {
+            input.lock().unwrap().key(key, true).unwrap();
+            input.lock().unwrap().key(key, false).unwrap();
+        }
+        // Typed text may take the keys over; the next chord puts them back.
+        type_text(&input, "è").await.unwrap();
+        input.lock().unwrap().key("2", true).unwrap();
+        input.lock().unwrap().key("2", false).unwrap();
+        let codes: Vec<u32> = typed(&settle(&input, &log))
+            .into_iter()
+            .map(|(code, _)| code)
+            .collect();
+        assert_eq!(codes[..3], [4, 3, 30]);
+        assert_eq!(codes.last(), Some(&3));
+    }
+
     #[test]
     fn a_new_symbol_is_refused_while_a_key_is_held() {
         let (input, log) = fake_compositor();
         let input = Mutex::new(input);
         input.lock().unwrap().key("a", true).unwrap();
-        let refused = input.lock().unwrap().key("b", true);
+        let refused = input.lock().unwrap().key("è", true);
         assert!(matches!(refused, Err(DesktopError::InvalidInput(_))));
         input.lock().unwrap().key("a", false).unwrap();
-        input.lock().unwrap().key("b", true).unwrap();
-        input.lock().unwrap().key("b", false).unwrap();
+        input.lock().unwrap().key("è", true).unwrap();
+        input.lock().unwrap().key("è", false).unwrap();
         assert_eq!(presses(&settle(&input, &log)), 2);
     }
 
