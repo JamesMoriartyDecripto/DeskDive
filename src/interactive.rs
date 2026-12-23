@@ -98,7 +98,8 @@ pub async fn run(
                     stdout.flush()?;
                     writing = true;
                 }
-                SessionEvent::Error(reason) if !interactive => {
+                // With stdin still open (a service), report the error and keep listening.
+                SessionEvent::Error(reason) if !interactive && eof => {
                     if let Ok(status) = control.status().await
                         && status.state == SessionState::Paused && status.pause_cause.is_some() {
                         show(status.state, status.pause_cause, locale);
