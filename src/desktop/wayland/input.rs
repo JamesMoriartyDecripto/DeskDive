@@ -600,6 +600,7 @@ fn symbol(key: &str) -> Option<u32> {
         "pagedown" | "pgdn" | "next" => 0xff56,
         "end" => 0xff57,
         "insert" => 0xff63,
+        s if punctuation(s).is_some() => char_symbol(punctuation(s)?),
         s if s.chars().count() == 1 => char_symbol(s.chars().next()?),
         s if s.starts_with('f') => {
             0xffbd
@@ -608,6 +609,26 @@ fn symbol(key: &str) -> Option<u32> {
                     .ok()
                     .filter(|n| (1..=24).contains(n))?
         }
+        _ => return None,
+    })
+}
+
+/// Punctuation keys by name, as models write them: "Ctrl+plus" zooms in.
+fn punctuation(name: &str) -> Option<char> {
+    Some(match name {
+        "plus" | "kpadd" | "kpplus" | "numpadadd" | "add" => '+',
+        "minus" | "kpsubtract" | "kpminus" | "numpadsubtract" | "subtract" | "hyphen" => '-',
+        "equal" | "equals" => '=',
+        "comma" => ',',
+        "period" | "dot" => '.',
+        "slash" => '/',
+        "backslash" => '\\',
+        "semicolon" => ';',
+        "apostrophe" | "quote" => '\'',
+        "grave" => '`',
+        "bracketleft" => '[',
+        "bracketright" => ']',
+        "asterisk" | "kpmultiply" => '*',
         _ => return None,
     })
 }
@@ -1246,6 +1267,10 @@ mod tests {
         assert_eq!(symbol("é"), Some(0xe9));
         assert_eq!(symbol("界"), Some(0x0100_754c));
         assert_eq!(symbol("F25"), None);
+        assert_eq!(symbol("plus"), Some(0x2b));
+        assert_eq!(symbol("KP_Add"), Some(0x2b));
+        assert_eq!(symbol("equal"), Some(0x3d));
+        assert_eq!(symbol("minus"), Some(0x2d));
     }
 
     #[test]
