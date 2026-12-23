@@ -602,7 +602,12 @@ impl<C: Codec> Client<C> {
                 config.blocks,
                 config.still,
             ) {
-                Ok((updates, finish)) => break (reply.calls, updates, finish, reply.text),
+                Ok((updates, finish)) => {
+                    for call in &reply.calls {
+                        tracing::info!(target: TRACE, "tool {}: {}", call.name, call.arguments);
+                    }
+                    break (reply.calls, updates, finish, reply.text);
+                }
                 Err(batch) => {
                     // A malformed export may contain a path. Never echo or persist
                     // its raw arguments in a correction request.
@@ -721,7 +726,10 @@ impl<C: Codec> Brain for Client<C> {
                     BrainInput::ToolResult {
                         ref command_id,
                         ref result,
-                    } => match history.tool_results(&client.codec, command_id, result)? {
+                    } => match {
+                        tracing::info!(target: TRACE, "result: {}", result.wire_payload());
+                        history.tool_results(&client.codec, command_id, result)?
+                    } {
                         AfterTools::Pending => {
                             history.epoch.stage(&item, "");
                             continue;
@@ -765,6 +773,7 @@ impl<C: Codec> Brain for Client<C> {
                     history.epoch.offer(&o, revision, &mut scene);
                     let vision = &client.config.vision;
                     let image = media::jpeg(o.frame, vision.vision_max_edge).await?;
+                    save_debug_frame(&image, o.observation_id).await;
                     client
                         .codec
                         .attach_image(&mut turn, image, &vision.image_detail)?;
@@ -775,6 +784,29 @@ impl<C: Codec> Brain for Client<C> {
             }
             Ok(())
         })
+    }
+}
+
+/// Tool calls and results, logged only when RUST_LOG enables `deskdive::trace=info`.
+const TRACE: &str = "deskdive::trace";
+
+/// Keeps each screenshot exactly as the Brain receives it, only when
+/// DESKDIVE_DEBUG_FRAMES names a directory. Off by default.
+async fn save_debug_frame(image: &str, observation_id: u64) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let Some(dir) = std::env::var_os("DESKDIVE_DEBUG_FRAMES") else {
+        return;
+    };
+    let Ok(bytes) = STANDARD.decode(image) else {
+        return;
+    };
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let path = std::path::Path::new(&dir).join(format!("{millis}-{observation_id}.jpg"));
+    match tokio::fs::write(&path, bytes).await {
+        Ok(()) => tracing::info!(target: TRACE, "frame: {}", path.display()),
+        Err(error) => tracing::warn!(target: TRACE, "frame not saved: {error}"),
     }
 }
 
