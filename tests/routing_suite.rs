@@ -2342,6 +2342,10 @@ async fn local_decider_distinguishes_instructions_and_requires_the_configured_wa
         ("Please open Settings", Command),
         ("点击保存", Command),
         ("um", Ignore),
+        ("Mmm.", Ignore),
+        ("Un, un.  Grazie.", Ignore),
+        ("Grazie a tutti.", Ignore),
+        ("Grazie, ora scorri giù", Uncertain),
         ("I was talking to Sam", Ignore),
         ("maybe that one?", Uncertain),
     ] {

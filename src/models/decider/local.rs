@@ -110,7 +110,20 @@ fn chatter(phrase: &str) -> bool {
             | "grazie"
             | "grazie mille"
             | "ciao"
-    ) || [
+            // Whisper writes these over silence or background noise in Italian.
+            | "grazie a tutti"
+            | "grazie per la visione"
+            | "grazie per l attenzione"
+            | "sottotitoli creati dalla comunità amara org"
+            | "sottotitoli a cura di qtss"
+    ) || phrase.split(' ').all(|word| {
+        // Fillers and thanks alone, like "mmm" or "un un grazie", never ask for anything.
+        matches!(
+            word,
+            "uh" | "um" | "uhm" | "hmm" | "mm" | "mmm" | "ehm" | "eh" | "ah" | "oh" | "un"
+                | "ok" | "okay" | "grazie" | "thanks"
+        )
+    }) || [
         "i ",
         "we ",
         "he ",
