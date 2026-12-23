@@ -562,7 +562,11 @@ fn modifier_mask(key: &str) -> Option<u32> {
 }
 
 fn symbol(key: &str) -> Option<u32> {
-    let lower = key.to_ascii_lowercase();
+    let mut lower = key.to_ascii_lowercase();
+    // Models also write "Page_Down", "page down" or "PgDn".
+    if lower.chars().count() > 1 {
+        lower.retain(|c| c != '_' && c != ' ');
+    }
     Some(match lower.as_str() {
         "ctrl" | "control" => 0xffe3,
         "shift" => 0xffe1,
@@ -579,8 +583,8 @@ fn symbol(key: &str) -> Option<u32> {
         "up" | "arrowup" => 0xff52,
         "right" | "arrowright" => 0xff53,
         "down" | "arrowdown" => 0xff54,
-        "pageup" => 0xff55,
-        "pagedown" => 0xff56,
+        "pageup" | "pgup" | "prior" => 0xff55,
+        "pagedown" | "pgdn" | "next" => 0xff56,
         "end" => 0xff57,
         "insert" => 0xff63,
         s if s.chars().count() == 1 => char_symbol(s.chars().next()?),
